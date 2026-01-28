@@ -10,6 +10,7 @@ Expected shapes:
 from __future__ import annotations
 
 import argparse
+import csv
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -65,6 +66,17 @@ def _make_obs_config(
         p_block=p_block,
         noise_std=noise_std,
     )
+
+
+def _expected_eff_density(
+    density: float, grid_size: Tuple[int, int], block_size: Tuple[int, int], p_block: float
+) -> float:
+    h, w = grid_size
+    block_h = min(block_size[0], h)
+    block_w = min(block_size[1], w)
+    block_frac = (block_h * block_w) / float(h * w)
+    # Block is applied after point sampling, so expected effective density is reduced.
+    return max(0.0, density * (1.0 - p_block * block_frac))
 
 
 def _load_stats(stats_path: Path) -> NormalizationStats:
@@ -172,16 +184,23 @@ def main() -> None:
     parser.add_argument("--train-dir", type=Path, required=True)
     parser.add_argument("--val-dir", type=Path, required=True)
     parser.add_argument("--suffix", type=str, default=".npy")
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", type=str, default="cpu")
-    parser.add_argument("--obs-density", type=float, default=0.05)
+    parser.add_argument("--obs-density", type=float, default=0.5)
     parser.add_argument("--block-size", type=int, nargs=2, default=(8, 8))
     parser.add_argument("--p-block", type=float, default=0.5)
-    parser.add_argument("--noise-std", type=float, default=0.05)
+    parser.add_argument("--noise-std", type=float, default=0.2)
     parser.add_argument("--stats-path", type=Path, default=None)
+    parser.add_argument(
+        "--eval-densities",
+        type=str,
+        default=None,
+        help="Comma-separated densities for dense,medium,sparse (e.g. 0.2,0.05,0.01). "
+        "If omitted, dense defaults to --obs-density and medium/sparse scale from it.",
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -227,6 +246,33 @@ def main() -> None:
 
     run_dir = Path("runs/encoder/checkpoints")
     run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = Path("runs/encoder/train_log.csv")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not log_path.exists():
+        with log_path.open("w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    "epoch",
+                    "train_loss",
+                    "train_rmse",
+                    "train_eff_density",
+                    "val_loss",
+                    "val_rmse",
+                    "val_eff_density",
+                ]
+            )
+
+    best_val_rmse = float("inf")
+
+    expected_train_eff = _expected_eff_density(
+        args.obs_density, (h, w), tuple(args.block_size), args.p_block
+    )
+    print(
+        f"Expected effective density (train): {expected_train_eff:.4f} "
+        f"(target {args.obs_density:.4f})"
+    )
 
     train_config = _make_obs_config(
         density=args.obs_density,
@@ -288,6 +334,20 @@ def main() -> None:
             f"val_eff_density {val_eff_density:.4f}"
         )
 
+        with log_path.open("a", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    epoch,
+                    f"{train_loss:.6f}",
+                    f"{train_rmse:.6f}",
+                    f"{train_eff_density:.6f}",
+                    f"{val_loss:.6f}",
+                    f"{val_rmse:.6f}",
+                    f"{val_eff_density:.6f}",
+                ]
+            )
+
         ckpt_path = run_dir / f"epoch_{epoch:03d}.pt"
         torch.save(
             {
@@ -299,7 +359,33 @@ def main() -> None:
             ckpt_path,
         )
 
-    densities = {"dense": 0.20, "medium": 0.05, "sparse": 0.01}
+        if val_rmse < best_val_rmse:
+            best_val_rmse = val_rmse
+            best_path = run_dir / "best.pt"
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state": model.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "config": vars(args),
+                    "best_val_rmse": best_val_rmse,
+                },
+                best_path,
+            )
+            print(f"New best checkpoint saved: {best_path} (val_rmse={best_val_rmse:.4f})")
+
+    if args.eval_densities is None:
+        densities = {
+            "dense": args.obs_density,
+            "medium": args.obs_density * 0.25,
+            "sparse": args.obs_density * 0.05,
+        }
+    else:
+        vals = [float(v) for v in args.eval_densities.split(",")]
+        if len(vals) != 3:
+            raise ValueError("--eval-densities must have three comma-separated values")
+        densities = {"dense": vals[0], "medium": vals[1], "sparse": vals[2]}
+
     rmse_by_density = eval_rmse_by_density(
         model=model,
         loader=val_loader,
@@ -311,7 +397,13 @@ def main() -> None:
         noise_std=args.noise_std,
     )
     for name, (rmse, eff_density) in rmse_by_density.items():
-        print(f"val_rmse_{name}: {rmse:.4f} | eff_density_{name}: {eff_density:.4f}")
+        expected_eff = _expected_eff_density(
+            densities[name], (h, w), tuple(args.block_size), args.p_block
+        )
+        print(
+            f"val_rmse_{name}: {rmse:.4f} | eff_density_{name}: {eff_density:.4f} "
+            f"(expected ~{expected_eff:.4f}, target {densities[name]:.4f})"
+        )
 
 
 if __name__ == "__main__":
