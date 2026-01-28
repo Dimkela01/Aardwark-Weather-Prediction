@@ -2,7 +2,8 @@
 
 Assumptions:
 - Each timestep is stored as a single .npy or .npz file on disk.
-- Each file contains a full grid with shape (H, W, C) and C=2.
+- Files are stored with shape (lon, lat, C) and are transposed to (lat, lon, C) on load.
+- After loading, each sample has shape (H, W, C) where H=lat, W=lon, and C=2.
 - Variables are ordered consistently across all files (e.g., [Z500, T850]).
 """
 
@@ -80,13 +81,18 @@ class ERA5Dataset(Dataset):
         """Load array from .npy or .npz file.
 
         For .npz, uses the first array in the archive.
+        Note: Transposes (lon, lat, C) to (lat, lon, C) to match convention.
         """
         if path.endswith(".npz"):
             with np.load(path) as data:
                 if len(data.files) == 0:
                     raise ValueError(f"Empty npz archive: {path}")
-                return data[data.files[0]]
-        return np.load(path)
+                arr = data[data.files[0]]
+                # Transpose from (lon, lat, C) to (lat, lon, C)
+                return np.transpose(arr, (1, 0, 2))
+        arr = np.load(path)
+        # Transpose from (lon, lat, C) to (lat, lon, C)
+        return np.transpose(arr, (1, 0, 2))
 
     def _normalize(self, x: np.ndarray) -> np.ndarray:
         """Apply per-variable normalization (x - mean) / std."""
