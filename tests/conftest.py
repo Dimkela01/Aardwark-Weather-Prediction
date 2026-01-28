@@ -1,0 +1,9 @@
+"""Pytest configuration for local imports."""
+
+import sys
+from pathlib import Path
+
+# Ensure project root is on sys.path for `data` and `utils` imports.
+ROOT = Path(__file__).resolve().parents[1]
+if ROOT.as_posix() not in sys.path:
+    sys.path.insert(0, ROOT.as_posix())

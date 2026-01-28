@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+
+# Data and outputs
+data/
+runs/
+
+# Numpy data
+*.npy
+*.npz
+
+# OS
+.DS_Store
