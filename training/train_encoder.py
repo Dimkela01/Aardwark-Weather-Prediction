@@ -18,7 +18,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from data.era5_dataset import ERA5Dataset
+from data.era5_dataset import ERA5Dataset, NormalizationStats
 from data.synthetic_observations import (
     ObservationConfig,
     SyntheticObservationGenerator,
@@ -65,6 +65,17 @@ def _make_obs_config(
         p_block=p_block,
         noise_std=noise_std,
     )
+
+
+def _load_stats(stats_path: Path) -> NormalizationStats:
+    data = np.load(stats_path)
+    if "mean" in data and "std" in data:
+        mean = data["mean"]
+        std = data["std"]
+    else:
+        mean = data[data.files[0]]
+        std = data[data.files[1]]
+    return NormalizationStats(mean=mean.tolist(), std=std.tolist())
 
 
 def _apply_observations(
@@ -170,12 +181,26 @@ def main() -> None:
     parser.add_argument("--block-size", type=int, nargs=2, default=(8, 8))
     parser.add_argument("--p-block", type=float, default=0.5)
     parser.add_argument("--noise-std", type=float, default=0.05)
+    parser.add_argument("--stats-path", type=Path, default=None)
     args = parser.parse_args()
 
     device = torch.device(args.device)
 
-    train_ds = ERA5Dataset(data_dir=args.train_dir.as_posix(), suffix=args.suffix)
-    val_ds = ERA5Dataset(data_dir=args.val_dir.as_posix(), suffix=args.suffix)
+    normalization = None
+    if args.stats_path is not None:
+        normalization = _load_stats(args.stats_path)
+        print(f"Loaded normalization stats from {args.stats_path}")
+
+    train_ds = ERA5Dataset(
+        data_dir=args.train_dir.as_posix(),
+        suffix=args.suffix,
+        normalization=normalization,
+    )
+    val_ds = ERA5Dataset(
+        data_dir=args.val_dir.as_posix(),
+        suffix=args.suffix,
+        normalization=normalization,
+    )
 
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers

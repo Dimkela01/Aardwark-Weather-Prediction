@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from data.era5_dataset import ERA5Dataset
+from data.era5_dataset import ERA5Dataset, NormalizationStats
 from data.synthetic_observations import (
     ObservationConfig,
     SyntheticObservationGenerator,
@@ -43,6 +43,17 @@ def _masked_mse(
 def _compute_rmse(pred: torch.Tensor, target: torch.Tensor) -> float:
     mse = torch.mean((pred - target) ** 2)
     return torch.sqrt(mse).item()
+
+
+def _load_stats(stats_path: Path) -> NormalizationStats:
+    data = np.load(stats_path)
+    if "mean" in data and "std" in data:
+        mean = data["mean"]
+        std = data["std"]
+    else:
+        mean = data[data.files[0]]
+        std = data[data.files[1]]
+    return NormalizationStats(mean=mean.tolist(), std=std.tolist())
 
 
 def _apply_observations(
@@ -108,6 +119,7 @@ def main() -> None:
     parser.add_argument("--p-block", type=float, default=0.5)
     parser.add_argument("--cache-size", type=int, default=16)
     parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder/overfit_debug"))
+    parser.add_argument("--stats-path", type=Path, default=None)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -115,7 +127,16 @@ def main() -> None:
 
     device = torch.device(args.device)
 
-    dataset = ERA5Dataset(data_dir=args.data_dir.as_posix(), suffix=args.suffix)
+    normalization = None
+    if args.stats_path is not None:
+        normalization = _load_stats(args.stats_path)
+        print(f"Loaded normalization stats from {args.stats_path}")
+
+    dataset = ERA5Dataset(
+        data_dir=args.data_dir.as_posix(),
+        suffix=args.suffix,
+        normalization=normalization,
+    )
     cache_size = min(args.cache_size, len(dataset))
     if cache_size < 2:
         raise ValueError("Need at least 2 samples for overfit cache.")
