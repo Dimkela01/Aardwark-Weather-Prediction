@@ -9,13 +9,5 @@ __pycache__/
 # Virtual environments
 .venv/
 
-# Data and outputs
-data/
-runs/
-
-# Numpy data
-*.npy
-*.npz
-
 # OS
 .DS_Store
