@@ -1,8 +1,10 @@
 """Compute per-variable mean/std for training normalization.
 
-Assumes each file contains a grid array with shape (H, W, C=2) in key "x"
-(if .npz) or as the full array (if .npy). The stats are computed across all
-pixels and timesteps using a streaming algorithm.
+Assumes each file contains:
+  inputs: (H, W, 3) for [MSLP, T2M, TCWV/Q850]
+  targets: (H, W, 2) for [Z500, T850]
+
+Stats are computed across all pixels and timesteps using a streaming algorithm.
 """
 
 from __future__ import annotations
@@ -14,15 +16,13 @@ from typing import Tuple
 import numpy as np
 
 
-def _load_array(path: Path) -> np.ndarray:
-    if path.suffix == ".npz":
-        with np.load(path) as data:
-            if "x" in data:
-                return data["x"]
-            if len(data.files) == 0:
-                raise ValueError(f"Empty npz archive: {path}")
-            return data[data.files[0]]
-    return np.load(path)
+def _load_inputs_targets(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    if path.suffix != ".npz":
+        raise ValueError("Expected .npz files with inputs/targets")
+    with np.load(path) as data:
+        if "inputs" not in data or "targets" not in data:
+            raise ValueError(f"Expected 'inputs' and 'targets' in {path}")
+        return data["inputs"], data["targets"]
 
 
 def _update_running_stats(
@@ -61,26 +61,46 @@ def main() -> None:
     if not files:
         raise ValueError(f"No files found in {args.train_dir} with suffix {args.suffix}")
 
-    mean = np.zeros(2, dtype=np.float64)
-    m2 = np.zeros(2, dtype=np.float64)
-    count = 0
+    in_mean = np.zeros(3, dtype=np.float64)
+    in_m2 = np.zeros(3, dtype=np.float64)
+    in_count = 0
+    tgt_mean = np.zeros(2, dtype=np.float64)
+    tgt_m2 = np.zeros(2, dtype=np.float64)
+    tgt_count = 0
 
     for i, path in enumerate(files, start=1):
-        arr = _load_array(path)
-        if arr.ndim != 3 or arr.shape[-1] != 2:
-            raise ValueError(f"Expected (H, W, 2) array in {path}, got {arr.shape}")
-        batch = arr.reshape(-1, 2)
-        mean, m2, count = _update_running_stats(mean, m2, count, batch)
+        inputs, targets = _load_inputs_targets(path)
+        if inputs.ndim != 3 or inputs.shape[-1] != 3:
+            raise ValueError(f"Expected (H, W, 3) inputs in {path}, got {inputs.shape}")
+        if targets.ndim != 3 or targets.shape[-1] != 2:
+            raise ValueError(f"Expected (H, W, 2) targets in {path}, got {targets.shape}")
+
+        in_batch = inputs.reshape(-1, 3)
+        tgt_batch = targets.reshape(-1, 2)
+
+        in_mean, in_m2, in_count = _update_running_stats(in_mean, in_m2, in_count, in_batch)
+        tgt_mean, tgt_m2, tgt_count = _update_running_stats(tgt_mean, tgt_m2, tgt_count, tgt_batch)
         if i % 100 == 0:
             print(f"Processed {i}/{len(files)} files")
 
-    std = np.sqrt(m2 / count)
+    in_std = np.sqrt(in_m2 / in_count)
+    tgt_std = np.sqrt(tgt_m2 / tgt_count)
     out_path = args.out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out_path, mean=mean.astype(np.float32), std=std.astype(np.float32), count=count)
+    np.savez(
+        out_path,
+        input_mean=in_mean.astype(np.float32),
+        input_std=in_std.astype(np.float32),
+        target_mean=tgt_mean.astype(np.float32),
+        target_std=tgt_std.astype(np.float32),
+        input_count=in_count,
+        target_count=tgt_count,
+    )
     print("Saved stats to", out_path)
-    print("mean:", mean)
-    print("std:", std)
+    print("input_mean:", in_mean)
+    print("input_std:", in_std)
+    print("target_mean:", tgt_mean)
+    print("target_std:", tgt_std)
 
 
 if __name__ == "__main__":

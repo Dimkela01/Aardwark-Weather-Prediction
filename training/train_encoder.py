@@ -1,16 +1,18 @@
-"""Train the ViT encoder on synthetic observations.
+"""Train the ViT encoder on multi-lag synthetic observations.
 
 Expected shapes:
-- Dataset returns x_t, x_{t+1} as (B, H, W, C)
-- Synthetic observations produce x_obs (B, H, W, C) and mask (B, H, W, 1)
-- Encoder input is concat(x_obs, mask_float) -> (B, H, W, C+1)
-- Encoder output is x_hat -> (B, H, W, C)
+- Dataset returns x_in_lags: (B, 3, H, W, 3) and y_t0: (B, H, W, 2)
+- LagMixer produces x_mixed: (B, H, W, 3) and lag_onehot: (B, H, W, 9)
+- Synthetic observations produce x_obs/mask: (B, H, W, 3)
+- Encoder input: concat(x_obs, mask_float, lag_onehot) -> (B, H, W, 15)
+- Encoder output: (B, H, W, 2)
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -19,30 +21,11 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from data.era5_dataset import ERA5Dataset, NormalizationStats
-from data.synthetic_observations import (
-    ObservationConfig,
-    SyntheticObservationGenerator,
-    concat_obs_and_mask,
-)
+from data.multilag_dataset import MultiLagERA5Dataset
+from data.era5_dataset import NormalizationStats
+from data.synthetic_observations import ObservationConfig, SyntheticObservationGenerator
 from models.vit_encoder import ViTEncoder, ViTEncoderConfig
-from utils.spec import NUM_CHANNELS
-
-
-def _masked_mse(
-    pred: torch.Tensor, target: torch.Tensor, mask_f: torch.Tensor
-) -> torch.Tensor:
-    """Mean squared error over masked elements.
-
-    Args:
-        pred, target: (B, H, W, C)
-        mask_f: (B, H, W, 1) float mask with 1=include
-    """
-    eps = 1e-8
-    mse = (pred - target) ** 2
-    weighted = mse * mask_f
-    denom = mask_f.sum() * pred.shape[-1] + eps
-    return weighted.sum() / denom
+from utils.lag_mixer import LagMixer
 
 
 def _compute_rmse(pred: torch.Tensor, target: torch.Tensor) -> float:
@@ -50,22 +33,38 @@ def _compute_rmse(pred: torch.Tensor, target: torch.Tensor) -> float:
     return torch.sqrt(mse).item()
 
 
-def _make_obs_config(
-    density: float,
-    grid_size: Tuple[int, int],
-    block_size: Tuple[int, int],
-    p_block: float,
-    noise_std: float,
-) -> ObservationConfig:
-    h, w = grid_size
-    num_points = max(1, int(density * h * w))
-    return ObservationConfig(
-        num_points=num_points,
-        block_size=block_size,
-        p_point=1.0,
-        p_block=p_block,
-        noise_std=noise_std,
+def _load_stats(stats_path: Path) -> Tuple[NormalizationStats, NormalizationStats]:
+    data = np.load(stats_path)
+    if not all(k in data for k in ["input_mean", "input_std", "target_mean", "target_std"]):
+        raise ValueError("Stats file missing input/target mean/std keys")
+    input_stats = NormalizationStats(
+        mean=data["input_mean"].tolist(), std=data["input_std"].tolist()
     )
+    target_stats = NormalizationStats(
+        mean=data["target_mean"].tolist(), std=data["target_std"].tolist()
+    )
+    return input_stats, target_stats
+
+
+def _apply_observations(
+    x_mixed: torch.Tensor, generator: SyntheticObservationGenerator
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply synthetic observations to a batch.
+
+    Args:
+        x_mixed: (B, H, W, 3)
+        generator: SyntheticObservationGenerator
+    Returns:
+        x_obs: (B, H, W, 3)
+        mask: (B, H, W, 3)
+    """
+    x_obs_list = []
+    mask_list = []
+    for i in range(x_mixed.shape[0]):
+        x_obs_i, mask_i = generator(x_mixed[i])
+        x_obs_list.append(x_obs_i)
+        mask_list.append(mask_i)
+    return torch.stack(x_obs_list, dim=0), torch.stack(mask_list, dim=0)
 
 
 def _expected_eff_density(
@@ -75,40 +74,7 @@ def _expected_eff_density(
     block_h = min(block_size[0], h)
     block_w = min(block_size[1], w)
     block_frac = (block_h * block_w) / float(h * w)
-    # Block is applied after point sampling, so expected effective density is reduced.
     return max(0.0, density * (1.0 - p_block * block_frac))
-
-
-def _load_stats(stats_path: Path) -> NormalizationStats:
-    data = np.load(stats_path)
-    if "mean" in data and "std" in data:
-        mean = data["mean"]
-        std = data["std"]
-    else:
-        mean = data[data.files[0]]
-        std = data[data.files[1]]
-    return NormalizationStats(mean=mean.tolist(), std=std.tolist())
-
-
-def _apply_observations(
-    x_t: torch.Tensor, generator: SyntheticObservationGenerator
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Apply synthetic observations to a batch.
-
-    Args:
-        x_t: (B, H, W, C)
-        generator: SyntheticObservationGenerator to reuse across batches.
-    Returns:
-        x_obs: (B, H, W, C)
-        mask: (B, H, W, 1)
-    """
-    x_obs_list = []
-    mask_list = []
-    for i in range(x_t.shape[0]):
-        x_obs_i, mask_i = generator(x_t[i])
-        x_obs_list.append(x_obs_i)
-        mask_list.append(mask_i)
-    return torch.stack(x_obs_list, dim=0), torch.stack(mask_list, dim=0)
 
 
 def _evaluate_val(
@@ -116,30 +82,45 @@ def _evaluate_val(
     loader: DataLoader,
     device: torch.device,
     generator: SyntheticObservationGenerator,
-) -> Tuple[float, float, float]:
-    """Evaluate loss, RMSE, and effective density on validation set."""
+    lag_mixer: LagMixer,
+    fixed_lag_indices: torch.Tensor | None,
+) -> Tuple[float, float, np.ndarray, float]:
+    """Evaluate loss, RMSE, per-variable density, and overall density."""
     model.eval()
     losses = []
     rmses = []
-    densities = []
+    per_var = []
+    overall = []
     with torch.no_grad():
-        for x_t, _x_t1 in loader:
-            x_t = x_t.to(device)
-            x_obs, mask = _apply_observations(x_t, generator)
-            x_in = concat_obs_and_mask(x_obs, mask)
-            x_hat = model(x_in)
+        for x_in_lags, y_t0 in loader:
+            x_in_lags = x_in_lags.to(device)
+            y_t0 = y_t0.to(device)
 
-            mask_f = mask.to(x_t.dtype)
-            missing_f = 1.0 - mask_f
-            mse_missing = _masked_mse(x_hat, x_t, missing_f)
-            mse_observed = _masked_mse(x_hat, x_t, mask_f)
-            loss = 0.9 * mse_missing + 0.1 * mse_observed
+            if fixed_lag_indices is None:
+                x_mixed, lag_onehot, _ = lag_mixer(x_in_lags)
+            else:
+                lag_idx = fixed_lag_indices[: x_in_lags.shape[0]]
+                x_mixed, lag_onehot, _ = lag_mixer(x_in_lags, lag_indices=lag_idx)
 
+            x_obs, mask = _apply_observations(x_mixed, generator)
+            mask_f = mask.to(x_mixed.dtype)
+
+            enc_in = torch.cat([x_obs, mask_f, lag_onehot], dim=-1)
+            y_hat = model(enc_in)
+
+            loss = torch.mean((y_hat - y_t0) ** 2)
             losses.append(loss.item())
-            rmses.append(_compute_rmse(x_hat, x_t))
-            densities.append(mask_f.mean().item())
+            rmses.append(_compute_rmse(y_hat, y_t0))
+
+            per_var.append(mask_f.mean(dim=(0, 1, 2)).cpu().numpy())
+            overall.append(mask_f.mean().item())
     model.train()
-    return float(np.mean(losses)), float(np.mean(rmses)), float(np.mean(densities))
+    return (
+        float(np.mean(losses)),
+        float(np.mean(rmses)),
+        np.mean(np.stack(per_var, axis=0), axis=0),
+        float(np.mean(overall)),
+    )
 
 
 def eval_rmse_by_density(
@@ -151,29 +132,42 @@ def eval_rmse_by_density(
     block_size: Tuple[int, int],
     p_block: float,
     noise_std: float,
+    lag_mixer: LagMixer,
+    fixed_lag_indices: torch.Tensor | None,
 ) -> Dict[str, Tuple[float, float]]:
-    """Compute RMSE for Dense/Medium/Sparse regimes on the val set."""
+    """Compute RMSE and effective density for density regimes on the val set."""
     results: Dict[str, Tuple[float, float]] = {}
     model.eval()
     with torch.no_grad():
         for name, density in densities.items():
             rmses = []
             eff_densities = []
-            config = _make_obs_config(
-                density=density,
-                grid_size=grid_size,
+            config = ObservationConfig(
+                num_points=max(1, int(density * grid_size[0] * grid_size[1])),
                 block_size=block_size,
+                p_point=1.0,
                 p_block=p_block,
                 noise_std=noise_std,
             )
             generator = SyntheticObservationGenerator(config)
-            for x_t, _x_t1 in loader:
-                x_t = x_t.to(device)
-                x_obs, mask = _apply_observations(x_t, generator)
-                x_in = concat_obs_and_mask(x_obs, mask)
-                x_hat = model(x_in)
-                rmses.append(_compute_rmse(x_hat, x_t))
-                eff_densities.append(mask.to(x_t.dtype).mean().item())
+            for x_in_lags, y_t0 in loader:
+                x_in_lags = x_in_lags.to(device)
+                y_t0 = y_t0.to(device)
+
+                if fixed_lag_indices is None:
+                    x_mixed, lag_onehot, _ = lag_mixer(x_in_lags)
+                else:
+                    lag_idx = fixed_lag_indices[: x_in_lags.shape[0]]
+                    x_mixed, lag_onehot, _ = lag_mixer(x_in_lags, lag_indices=lag_idx)
+
+                x_obs, mask = _apply_observations(x_mixed, generator)
+                mask_f = mask.to(x_mixed.dtype)
+
+                enc_in = torch.cat([x_obs, mask_f, lag_onehot], dim=-1)
+                y_hat = model(enc_in)
+
+                rmses.append(_compute_rmse(y_hat, y_t0))
+                eff_densities.append(mask_f.mean().item())
             results[name] = (float(np.mean(rmses)), float(np.mean(eff_densities)))
     model.train()
     return results
@@ -183,7 +177,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-dir", type=Path, required=True)
     parser.add_argument("--val-dir", type=Path, required=True)
-    parser.add_argument("--suffix", type=str, default=".npy")
+    parser.add_argument("--suffix", type=str, default=".npz")
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -195,30 +189,44 @@ def main() -> None:
     parser.add_argument("--noise-std", type=float, default=0.2)
     parser.add_argument("--stats-path", type=Path, default=None)
     parser.add_argument(
+        "--resume-path",
+        type=Path,
+        default=None,
+        help="Path to a checkpoint (.pt) to resume from (e.g., best.pt).",
+    )
+    parser.add_argument(
         "--eval-densities",
         type=str,
         default=None,
         help="Comma-separated densities for dense,medium,sparse (e.g. 0.2,0.05,0.01). "
         "If omitted, dense defaults to --obs-density and medium/sparse scale from it.",
     )
+    parser.add_argument(
+        "--overfit-mode",
+        action="store_true",
+        help="Deterministic lag choices and zero noise for sanity checks.",
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device)
 
-    normalization = None
+    input_norm = None
+    target_norm = None
     if args.stats_path is not None:
-        normalization = _load_stats(args.stats_path)
+        input_norm, target_norm = _load_stats(args.stats_path)
         print(f"Loaded normalization stats from {args.stats_path}")
 
-    train_ds = ERA5Dataset(
+    train_ds = MultiLagERA5Dataset(
         data_dir=args.train_dir.as_posix(),
         suffix=args.suffix,
-        normalization=normalization,
+        input_norm=input_norm,
+        target_norm=target_norm,
     )
-    val_ds = ERA5Dataset(
+    val_ds = MultiLagERA5Dataset(
         data_dir=args.val_dir.as_posix(),
         suffix=args.suffix,
-        normalization=normalization,
+        input_norm=input_norm,
+        target_norm=target_norm,
     )
 
     train_loader = DataLoader(
@@ -228,17 +236,15 @@ def main() -> None:
         val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers
     )
 
-    # Infer grid size from the first sample.
-    sample_x, _ = train_ds[0]
-    h, w, c = sample_x.shape
-    if c != NUM_CHANNELS:
-        raise ValueError(f"Expected {NUM_CHANNELS} channels, got {c}")
+    sample_x, sample_y = train_ds[0]
+    _, h, w, c_in = sample_x.shape
+    c_out = sample_y.shape[-1]
 
     model = ViTEncoder(
         ViTEncoderConfig(
             grid_size=(h, w),
-            in_channels=NUM_CHANNELS + 1,
-            out_channels=NUM_CHANNELS,
+            in_channels=15,
+            out_channels=c_out,
         )
     ).to(device)
 
@@ -257,14 +263,31 @@ def main() -> None:
                     "epoch",
                     "train_loss",
                     "train_rmse",
-                    "train_eff_density",
+                    "train_eff_density_mslp",
+                    "train_eff_density_t2m",
+                    "train_eff_density_tcwv",
+                    "train_eff_density_overall",
                     "val_loss",
                     "val_rmse",
-                    "val_eff_density",
+                    "val_eff_density_mslp",
+                    "val_eff_density_t2m",
+                    "val_eff_density_tcwv",
+                    "val_eff_density_overall",
                 ]
             )
 
     best_val_rmse = float("inf")
+    start_epoch = 1
+    if args.resume_path is not None and args.resume_path.exists():
+        ckpt = torch.load(args.resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state"])
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "best_val_rmse" in ckpt:
+            best_val_rmse = float(ckpt["best_val_rmse"])
+        if "epoch" in ckpt:
+            start_epoch = int(ckpt["epoch"]) + 1
+        print(f"Resumed from {args.resume_path} (start_epoch={start_epoch})")
 
     expected_train_eff = _expected_eff_density(
         args.obs_density, (h, w), tuple(args.block_size), args.p_block
@@ -274,64 +297,70 @@ def main() -> None:
         f"(target {args.obs_density:.4f})"
     )
 
-    train_config = _make_obs_config(
-        density=args.obs_density,
-        grid_size=(h, w),
+    obs_config = ObservationConfig(
+        num_points=max(1, int(args.obs_density * h * w)),
         block_size=tuple(args.block_size),
+        p_point=1.0,
         p_block=args.p_block,
-        noise_std=args.noise_std,
+        noise_std=0.0 if args.overfit_mode else args.noise_std,
     )
-    train_generator = SyntheticObservationGenerator(train_config)
+    obs_generator = SyntheticObservationGenerator(obs_config)
+    lag_mixer = LagMixer(lag_count=3)
 
-    val_config = _make_obs_config(
-        density=args.obs_density,
-        grid_size=(h, w),
-        block_size=tuple(args.block_size),
-        p_block=args.p_block,
-        noise_std=args.noise_std,
-    )
-    val_generator = SyntheticObservationGenerator(val_config)
+    fixed_lag_indices = None
+    if args.overfit_mode:
+        torch.manual_seed(0)
+        fixed_lag_indices = torch.zeros((args.batch_size, c_in), dtype=torch.long, device=device)
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         losses = []
         rmses = []
-        densities = []
+        per_var = []
+        overall = []
 
-        for x_t, _x_t1 in train_loader:
-            x_t = x_t.to(device)
-            x_obs, mask = _apply_observations(x_t, train_generator)
-            x_in = concat_obs_and_mask(x_obs, mask)
+        for x_in_lags, y_t0 in train_loader:
+            x_in_lags = x_in_lags.to(device)
+            y_t0 = y_t0.to(device)
 
-            x_hat = model(x_in)
-            mask_f = mask.to(x_t.dtype)
-            densities.append(mask_f.mean().item())
-            missing_f = 1.0 - mask_f
-            mse_missing = _masked_mse(x_hat, x_t, missing_f)
-            mse_observed = _masked_mse(x_hat, x_t, mask_f)
-            loss = 0.9 * mse_missing + 0.1 * mse_observed
+            if fixed_lag_indices is None:
+                x_mixed, lag_onehot, _ = lag_mixer(x_in_lags)
+            else:
+                lag_idx = fixed_lag_indices[: x_in_lags.shape[0]]
+                x_mixed, lag_onehot, _ = lag_mixer(x_in_lags, lag_indices=lag_idx)
+
+            x_obs, mask = _apply_observations(x_mixed, obs_generator)
+            mask_f = mask.to(x_mixed.dtype)
+
+            enc_in = torch.cat([x_obs, mask_f, lag_onehot], dim=-1)
+            y_hat = model(enc_in)
+
+            loss = torch.mean((y_hat - y_t0) ** 2)
 
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
             losses.append(loss.item())
-            rmses.append(_compute_rmse(x_hat, x_t))
+            rmses.append(_compute_rmse(y_hat, y_t0))
+            per_var.append(mask_f.mean(dim=(0, 1, 2)).cpu().numpy())
+            overall.append(mask_f.mean().item())
 
         train_loss = float(np.mean(losses))
         train_rmse = float(np.mean(rmses))
-        train_eff_density = float(np.mean(densities))
+        train_per_var = np.mean(np.stack(per_var, axis=0), axis=0)
+        train_overall = float(np.mean(overall))
 
-        val_loss, val_rmse, val_eff_density = _evaluate_val(
-            model, val_loader, device, val_generator
+        val_loss, val_rmse, val_per_var, val_overall = _evaluate_val(
+            model, val_loader, device, obs_generator, lag_mixer, fixed_lag_indices
         )
 
         print(
             f"Epoch {epoch:03d} | "
             f"train_loss {train_loss:.4f} | train_rmse {train_rmse:.4f} | "
-            f"train_eff_density {train_eff_density:.4f} | "
+            f"train_eff_density {train_overall:.4f} | "
             f"val_loss {val_loss:.4f} | val_rmse {val_rmse:.4f} | "
-            f"val_eff_density {val_eff_density:.4f}"
+            f"val_eff_density {val_overall:.4f}"
         )
 
         with log_path.open("a", newline="") as f:
@@ -341,10 +370,16 @@ def main() -> None:
                     epoch,
                     f"{train_loss:.6f}",
                     f"{train_rmse:.6f}",
-                    f"{train_eff_density:.6f}",
+                    f"{train_per_var[0]:.6f}",
+                    f"{train_per_var[1]:.6f}",
+                    f"{train_per_var[2]:.6f}",
+                    f"{train_overall:.6f}",
                     f"{val_loss:.6f}",
                     f"{val_rmse:.6f}",
-                    f"{val_eff_density:.6f}",
+                    f"{val_per_var[0]:.6f}",
+                    f"{val_per_var[1]:.6f}",
+                    f"{val_per_var[2]:.6f}",
+                    f"{val_overall:.6f}",
                 ]
             )
 
@@ -372,7 +407,10 @@ def main() -> None:
                 },
                 best_path,
             )
-            print(f"New best checkpoint saved: {best_path} (val_rmse={best_val_rmse:.4f})")
+            print(
+                f"New best checkpoint saved: {best_path} "
+                f"(val_rmse={best_val_rmse:.4f})"
+            )
 
     if args.eval_densities is None:
         densities = {
@@ -394,7 +432,9 @@ def main() -> None:
         grid_size=(h, w),
         block_size=tuple(args.block_size),
         p_block=args.p_block,
-        noise_std=args.noise_std,
+        noise_std=0.0 if args.overfit_mode else args.noise_std,
+        lag_mixer=lag_mixer,
+        fixed_lag_indices=fixed_lag_indices,
     )
     for name, (rmse, eff_density) in rmse_by_density.items():
         expected_eff = _expected_eff_density(
@@ -404,6 +444,25 @@ def main() -> None:
             f"val_rmse_{name}: {rmse:.4f} | eff_density_{name}: {eff_density:.4f} "
             f"(expected ~{expected_eff:.4f}, target {densities[name]:.4f})"
         )
+
+    density_summary = {
+        "densities": densities,
+        "results": {
+            name: {
+                "rmse": rmse,
+                "effective_density": eff_density,
+                "expected_effective_density": _expected_eff_density(
+                    densities[name], (h, w), tuple(args.block_size), args.p_block
+                ),
+            }
+            for name, (rmse, eff_density) in rmse_by_density.items()
+        },
+    }
+    summary_path = Path("runs/encoder/density_summary.json")
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    with summary_path.open("w") as f:
+        json.dump(density_summary, f, indent=2)
+    print(f"Saved density summary to {summary_path}")
 
 
 if __name__ == "__main__":

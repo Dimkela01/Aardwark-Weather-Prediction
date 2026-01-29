@@ -1,6 +1,7 @@
 numpy
 torch
 matplotlib
+seaborn
 pytest
 xarray
 zarr

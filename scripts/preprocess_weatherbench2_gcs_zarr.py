@@ -1,4 +1,4 @@
-"""Preprocess WeatherBench2 ERA5 Zarr (GCS) into daily .npz files.
+"""Preprocess WeatherBench2 ERA5 Zarr (GCS) into 6-hourly .npz files.
 
 How to run in Colab:
   pip install xarray zarr fsspec gcsfs
@@ -7,15 +7,17 @@ How to run in Colab:
 
 Pipeline overview:
 - Open a public WB2 Zarr dataset on GCS via xarray (streaming, no full download).
-- For each day at the requested time-of-day:
+- For each 6-hourly timestamp in the requested range:
   - Select the exact timestamp (skip if missing).
   - Crop to Europe region (lat 35..70, lon -10..40).
-  - Select Z500 and T850 (either from z/t + level or z500/t850 variables).
+  - Inputs: MSLP, T2M, TCWV.
+  - Targets: Z500 (geopotential height), T850.
   - Downsample to ~5° using coarsen or stride.
   - Convert to float32, replace NaNs with 0 (log count), and save .npz.
 
-Output format per day:
-- x: float32 array (H, W, 2) with channels [Z500, T850]
+Output format per timestep:
+- inputs: float32 array (H, W, 3) for [MSLP, T2M, TCWV]
+- targets: float32 array (H, W, 2) for [Z500, T850]
 - lat: float32 array (H,)
 - lon: float32 array (W,)
 - time: ISO string
@@ -24,8 +26,9 @@ Output format per day:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -66,30 +69,18 @@ def _detect_level_name(var: xr.DataArray) -> str | None:
     return None
 
 
-def _select_variable(
-    ds: xr.Dataset, var_name: str, level: int | None, time_name: str, lat_name: str, lon_name: str
-) -> xr.DataArray:
-    da = ds[var_name]
+def _find_var(ds: xr.Dataset, candidates: Tuple[str, ...]) -> str | None:
+    for name in candidates:
+        if name in ds.data_vars:
+            return name
+    return None
+
+
+def _select_level(da: xr.DataArray, level: int) -> xr.DataArray:
     level_name = _detect_level_name(da)
-    if level is not None and level_name is not None:
-        da = da.sel({level_name: level})
-    return da
-
-
-def _pick_z_t_vars(ds: xr.Dataset) -> Tuple[str, str, bool]:
-    """Return (z_name, t_name, has_level) and prefer z/t if present."""
-    vars_set = set(ds.data_vars)
-    if "z" in vars_set and "t" in vars_set:
-        return "z", "t", True
-    if "z500" in vars_set and "t850" in vars_set:
-        return "z500", "t850", False
-    # Fall back to any variable containing z500/t850
-    for z_name in ("zg", "geopotential", "z500"):
-        if z_name in vars_set:
-            for t_name in ("t", "temperature", "t850"):
-                if t_name in vars_set:
-                    return z_name, t_name, True
-    raise KeyError("Could not find suitable Z/T variables in dataset.")
+    if level_name is None:
+        return da
+    return da.sel({level_name: level})
 
 
 def _maybe_convert_geopotential(z_da: xr.DataArray) -> xr.DataArray:
@@ -132,29 +123,18 @@ def _downsample(
         method = "coarsen"
 
     if method == "coarsen":
-        print(
-            f"Downsampling with coarsen (lat x{factor_lat}, lon x{factor_lon})."
-        )
-        return da.coarsen(
-            {lat_name: factor_lat, lon_name: factor_lon}, boundary="trim"
-        ).mean()
+        print(f"Downsampling with coarsen (lat x{factor_lat}, lon x{factor_lon}).")
+        return da.coarsen({lat_name: factor_lat, lon_name: factor_lon}, boundary="trim").mean()
 
     if method == "stride":
-        print(
-            f"Downsampling with stride (lat x{factor_lat}, lon x{factor_lon})."
-        )
-        return da.isel(
-            {
-                lat_name: slice(None, None, factor_lat),
-                lon_name: slice(None, None, factor_lon),
-            }
-        )
+        print(f"Downsampling with stride (lat x{factor_lat}, lon x{factor_lon}).")
+        return da.isel({lat_name: slice(None, None, factor_lat), lon_name: slice(None, None, factor_lon)})
 
     raise ValueError(f"Unknown downsample method: {method}")
 
 
-def _split_for_date(date: pd.Timestamp) -> str | None:
-    year = date.year
+def _split_for_time(ts: pd.Timestamp) -> str | None:
+    year = ts.year
     if 2014 <= year <= 2017:
         return "train"
     if year == 2018:
@@ -170,7 +150,12 @@ def main() -> None:
     parser.add_argument("--out-root", type=Path, default=Path("data"))
     parser.add_argument("--start-date", type=str, default="2014-01-01")
     parser.add_argument("--end-date", type=str, default="2019-12-31")
-    parser.add_argument("--time-of-day", type=str, default="00:00")
+    parser.add_argument(
+        "--time-of-day",
+        type=str,
+        default=None,
+        help="Optional HH:MM filter (e.g., 00:00). If omitted, use all 6-hourly times.",
+    )
     parser.add_argument(
         "--downsample-method",
         type=str,
@@ -181,9 +166,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print("Opening Zarr dataset...")
-    ds = xr.open_zarr(
-        args.zarr_path, consolidated=True, storage_options={"token": "anon"}
-    )
+    ds = xr.open_zarr(args.zarr_path, consolidated=True, storage_options={"token": "anon"})
 
     time_name = "time" if "time" in ds.coords else None
     if time_name is None:
@@ -203,78 +186,111 @@ def main() -> None:
     ds = _normalize_longitudes(ds, lon_name)
     ds = _ensure_lat_ascending(ds, lat_name)
 
-    z_name, t_name, has_level = _pick_z_t_vars(ds)
-    print(f"Using variables: Z='{z_name}', T='{t_name}', has_level={has_level}")
+    # Inputs
+    mslp_name = _find_var(ds, ("mean_sea_level_pressure", "msl", "mslp"))
+    t2m_name = _find_var(ds, ("2m_temperature", "t2m"))
+    tcwv_name = _find_var(ds, ("total_column_water_vapour", "tcwv"))
 
-    date_range = pd.date_range(args.start_date, args.end_date, freq="D")
-    time_of_day = args.time_of_day
+    if mslp_name is None or t2m_name is None or tcwv_name is None:
+        raise KeyError("Could not find MSLP, T2M, or TCWV variables in dataset.")
 
-    for date in date_range:
-        split = _split_for_date(date)
+    # Targets
+    z_name = _find_var(ds, ("geopotential", "z"))
+    t_name = _find_var(ds, ("temperature", "t"))
+    if z_name is None or t_name is None:
+        raise KeyError("Could not find geopotential or temperature variables in dataset.")
+
+    print(f"Using inputs: MSLP='{mslp_name}', T2M='{t2m_name}', TCWV='{tcwv_name}'")
+    print(f"Using targets: Z='{z_name}', T='{t_name}'")
+
+    start = pd.to_datetime(args.start_date)
+    end = pd.to_datetime(args.end_date) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+
+    ds_time = ds.sel({time_name: slice(start, end)})
+    times = pd.to_datetime(ds_time[time_name].values)
+
+    if args.time_of_day is not None:
+        hour, minute = [int(x) for x in args.time_of_day.split(":")]
+        times = [t for t in times if t.hour == hour and t.minute == minute]
+
+    for ts in times:
+        split = _split_for_time(ts)
         if split is None:
             continue
 
-        timestamp = pd.to_datetime(f"{date.date()} {time_of_day}")
-
         try:
-            ds_t = ds.sel({time_name: timestamp})
+            ds_t = ds.sel({time_name: ts})
         except (KeyError, ValueError):
-            print(f"Missing time {timestamp.isoformat()}; skipping.")
+            print(f"Missing time {ts.isoformat()}; skipping.")
             continue
 
-        # Region crop
-        ds_t = ds_t.sel(
-            {
-                lat_name: slice(35, 70),
-                lon_name: slice(-10, 40),
-            }
-        )
+        ds_t = ds_t.sel({lat_name: slice(35, 70), lon_name: slice(-10, 40)})
 
-        z_da = _select_variable(ds_t, z_name, 500 if has_level else None, time_name, lat_name, lon_name)
-        t_da = _select_variable(ds_t, t_name, 850 if has_level else None, time_name, lat_name, lon_name)
+        mslp = ds_t[mslp_name]
+        t2m = ds_t[t2m_name]
+        tcwv = ds_t[tcwv_name]
 
-        z_da = _maybe_convert_geopotential(z_da)
+        z500 = _select_level(ds_t[z_name], 500)
+        t850 = _select_level(ds_t[t_name], 850)
+        z500 = _maybe_convert_geopotential(z500)
 
         # Downsample to ~5 degrees.
-        z_da = _downsample(z_da, lat_name, lon_name, args.downsample_method)
-        t_da = _downsample(t_da, lat_name, lon_name, args.downsample_method)
+        mslp = _downsample(mslp, lat_name, lon_name, args.downsample_method)
+        t2m = _downsample(t2m, lat_name, lon_name, args.downsample_method)
+        tcwv = _downsample(tcwv, lat_name, lon_name, args.downsample_method)
+        z500 = _downsample(z500, lat_name, lon_name, args.downsample_method)
+        t850 = _downsample(t850, lat_name, lon_name, args.downsample_method)
 
-        # Align coords if needed.
-        z_da, t_da = xr.align(z_da, t_da, join="exact")
+        mslp, t2m, tcwv, z500, t850 = xr.align(mslp, t2m, tcwv, z500, t850, join="exact")
 
-        lat = z_da[lat_name].values.astype(np.float32)
-        lon = z_da[lon_name].values.astype(np.float32)
+        lat = mslp[lat_name].values.astype(np.float32)
+        lon = mslp[lon_name].values.astype(np.float32)
 
-        z_np = z_da.values.astype(np.float32)
-        t_np = t_da.values.astype(np.float32)
+        mslp_np = mslp.values.astype(np.float32)
+        t2m_np = t2m.values.astype(np.float32)
+        tcwv_np = tcwv.values.astype(np.float32)
+        z500_np = z500.values.astype(np.float32)
+        t850_np = t850.values.astype(np.float32)
 
-        nan_count = int(np.isnan(z_np).sum() + np.isnan(t_np).sum())
+        nan_count = int(
+            np.isnan(mslp_np).sum()
+            + np.isnan(t2m_np).sum()
+            + np.isnan(tcwv_np).sum()
+            + np.isnan(z500_np).sum()
+            + np.isnan(t850_np).sum()
+        )
         if nan_count > 0:
             print(f"NaNs found ({nan_count}); replacing with 0.")
-            z_np = np.nan_to_num(z_np)
-            t_np = np.nan_to_num(t_np)
+            mslp_np = np.nan_to_num(mslp_np)
+            t2m_np = np.nan_to_num(t2m_np)
+            tcwv_np = np.nan_to_num(tcwv_np)
+            z500_np = np.nan_to_num(z500_np)
+            t850_np = np.nan_to_num(t850_np)
 
-        if z_np.ndim != 2 or t_np.ndim != 2:
+        if any(arr.ndim != 2 for arr in (mslp_np, t2m_np, tcwv_np, z500_np, t850_np)):
             raise ValueError("Expected 2D arrays after slicing and level selection.")
 
-        x = np.stack([z_np, t_np], axis=-1)
-        if x.shape[-1] != 2:
-            raise ValueError(f"Final x shape invalid: {x.shape}")
+        inputs = np.stack([mslp_np, t2m_np, tcwv_np], axis=-1)
+        targets = np.stack([z500_np, t850_np], axis=-1)
+
+        if inputs.shape[-1] != 3 or targets.shape[-1] != 2:
+            raise ValueError(f"Invalid shapes inputs {inputs.shape}, targets {targets.shape}")
 
         out_dir = args.out_root / split
         out_dir.mkdir(parents=True, exist_ok=True)
-        date_str = date.strftime("%Y%m%d")
-        time_str = time_of_day.replace(":", "")
+        date_str = ts.strftime("%Y%m%d")
+        time_str = ts.strftime("%H%M")
         out_path = out_dir / f"{date_str}_{time_str}.npz"
 
         np.savez(
             out_path,
-            x=x,
+            inputs=inputs,
+            targets=targets,
             lat=lat,
             lon=lon,
-            time=timestamp.isoformat(),
+            time=ts.isoformat(),
         )
-        print(f"Wrote {out_path} | x shape {x.shape}")
+        print(f"Wrote {out_path} | inputs {inputs.shape} | targets {targets.shape}")
 
 
 if __name__ == "__main__":

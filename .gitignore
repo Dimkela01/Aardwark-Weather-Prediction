@@ -9,5 +9,9 @@ __pycache__/
 # Virtual environments
 .venv/
 
+# Model checkpoints (keep best.pt)
+*.pt
+!best.pt
+
 # OS
 .DS_Store
