@@ -84,10 +84,10 @@ class ViTProcessor(nn.Module):
                 f"Input grid size {(h, w)} does not match config {self.config.grid_size}"
             )
 
-        tokens = x.view(b, h * w, -1)
+        tokens = x.reshape(b, h * w, -1)
         tokens = self.input_proj(tokens)
         tokens = tokens + self.pos_embed
         tokens = self.encoder(tokens)
         out = self.output_proj(tokens)
-        out = out.view(b, h, w, -1)
+        out = out.reshape(b, h, w, -1)
         return out

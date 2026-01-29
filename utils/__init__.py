@@ -2,6 +2,7 @@
 
 from .config import ProjectPaths
 from .lag_mixer import LagMixer
+from .processor_bridge import encoder_to_processor, processor_to_encoder
 from .spec import (
     GRID_SHAPE_ORDER,
     NUM_CHANNELS,
@@ -14,6 +15,8 @@ from .spec import (
 __all__ = [
     "ProjectPaths",
     "LagMixer",
+    "encoder_to_processor",
+    "processor_to_encoder",
     "GRID_SHAPE_ORDER",
     "NUM_CHANNELS",
     "OBS_INPUT_CHANNELS",
