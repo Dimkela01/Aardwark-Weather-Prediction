@@ -68,7 +68,7 @@ def main() -> None:
     parser.add_argument("--train-dir", type=Path, default=Path("data/train"))
     parser.add_argument("--val-dir", type=Path, default=Path("data/val"))
     parser.add_argument("--test-dir", type=Path, default=Path("data/test"))
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=0)
