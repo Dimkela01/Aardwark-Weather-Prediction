@@ -235,11 +235,22 @@ def main() -> None:
             train_losses.append(loss.item())
             train_rmses.append(rmse)
 
-            # Progress
-            if (batch_idx + 1) % max(1, len(train_loader) // 5) == 0:
+            # Progress with validation every 18 batches
+            if (batch_idx + 1) % 18 == 0 or (batch_idx + 1) == len(train_loader):
+                # Compute intermediate train metrics
+                train_loss_so_far = float(np.mean(train_losses))
+                train_rmse_so_far = float(np.mean(train_rmses))
+                
+                # Compute validation metrics
+                val_loss, val_rmse = _evaluate_val(model, val_loader, device)
+                
+                # Switch back to training mode
+                model.train()
+                
                 print(
                     f"Epoch {epoch:3d} | Batch {batch_idx+1:3d}/{len(train_loader):3d} | "
-                    f"Loss: {loss.item():.6f} | RMSE: {rmse:.6f}"
+                    f"Train Loss: {train_loss_so_far:.6f} | Train RMSE: {train_rmse_so_far:.6f} | "
+                    f"Val Loss: {val_loss:.6f} | Val RMSE: {val_rmse:.6f}"
                 )
 
         # Validation
