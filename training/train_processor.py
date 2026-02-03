@@ -1,6 +1,7 @@
-"""Train the ViT processor on consecutive state pairs.
+"""Train the ViT processor on 24-hour ahead predictions.
 
-The processor learns atmospheric dynamics: x_t -> x_{t+1}
+The processor learns atmospheric dynamics: x_t -> x_{t+24h}
+For global data: 6-hour timesteps, so t+4 steps = t+24h
 """
 
 from __future__ import annotations
@@ -12,16 +13,18 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import argparse
 from typing import Tuple
+import csv
+from datetime import datetime
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from data.era5_dataset import ERA5Dataset
+from data.era5_dataset import NormalizationStats
+from data.global_era5_dataset import GlobalERA5Dataset
 from models.vit_processor import ViTProcessor, ViTProcessorConfig
-from utils.spec import NUM_CHANNELS
+import json
 
 
 def _compute_mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -45,16 +48,16 @@ def _evaluate_val(
     losses = []
     rmses = []
     with torch.no_grad():
-        for x_t, x_t1 in loader:
+        for x_t, x_t_plus_24h in loader:
             x_t = x_t.to(device)
-            x_t1 = x_t1.to(device)
+            x_t_plus_24h = x_t_plus_24h.to(device)
             
             # Forward pass
             x_pred = model(x_t)
             
             # Compute metrics
-            loss = _compute_mse(x_pred, x_t1)
-            rmse = _compute_rmse(x_pred, x_t1)
+            loss = _compute_mse(x_pred, x_t_plus_24h)
+            rmse = _compute_rmse(x_pred, x_t_plus_24h)
             
             losses.append(loss.item())
             rmses.append(rmse)
@@ -64,48 +67,73 @@ def _evaluate_val(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train ViT processor on weather dynamics")
-    parser.add_argument("--train-dir", type=Path, default=Path("data/train"))
-    parser.add_argument("--val-dir", type=Path, default=Path("data/val"))
-    parser.add_argument("--test-dir", type=Path, default=Path("data/test"))
+    parser = argparse.ArgumentParser(
+        description="Train ViT processor on 24-hour global weather dynamics"
+    )
+    parser.add_argument("--train-dir", type=Path, default=Path("data/train_global"))
+    parser.add_argument("--val-dir", type=Path, default=Path("data/val_global"))
+    parser.add_argument("--test-dir", type=Path, default=Path("data/test_global"))
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--step-offset", type=int, default=4, help="Steps ahead (4 steps = 24h)")
+    parser.add_argument("--early-stopping-patience", type=int, default=15, help="Early stopping patience")
     args = parser.parse_args()
 
     # Set seed for reproducibility
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    device = torch.device(args.device)
+    # Check CUDA availability and set device
+    if args.device == "cuda" and not torch.cuda.is_available():
+        print(f"WARNING: CUDA requested but not available. Falling back to CPU.")
+        device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
     print(f"Using device: {device}")
 
     # Load normalization statistics
-    from data.era5_dataset import NormalizationStats
-    norm_stats_path = Path("data/normalization_stats.npz")
+    norm_stats_path = Path("data/processor_normalization_stats.npz")
     if norm_stats_path.exists():
         norm_data = np.load(norm_stats_path)
         normalization = NormalizationStats(
             mean=norm_data['mean'],
             std=norm_data['std']
         )
-        print(f"Loaded normalization stats: mean={normalization.mean}, std={normalization.std}")
+        print(f"[OK] Loaded processor normalization stats")
+        print(f"  Mean: {normalization.mean}")
+        print(f"  Std:  {normalization.std}")
     else:
-        print("⚠️  WARNING: normalization_stats.npz not found!")
-        normalization = None
+        raise FileNotFoundError(f"Normalization stats not found: {norm_stats_path}")
 
     # Load datasets
-    print("\nLoading datasets...")
-    train_ds = ERA5Dataset(data_dir=args.train_dir.as_posix(), suffix=".npz", normalization=normalization)
-    val_ds = ERA5Dataset(data_dir=args.val_dir.as_posix(), suffix=".npz", normalization=normalization)
-    test_ds = ERA5Dataset(data_dir=args.test_dir.as_posix(), suffix=".npz", normalization=normalization)
+    print("\n" + "="*70)
+    print("Loading Global ERA5 Datasets (24-hour prediction)")
+    print("="*70)
+    train_ds = GlobalERA5Dataset(
+        data_dir=args.train_dir.as_posix(),
+        normalization=normalization,
+        step_offset=args.step_offset
+    )
+    val_ds = GlobalERA5Dataset(
+        data_dir=args.val_dir.as_posix(),
+        normalization=normalization,
+        step_offset=args.step_offset
+    )
+    test_ds = GlobalERA5Dataset(
+        data_dir=args.test_dir.as_posix(),
+        normalization=normalization,
+        step_offset=args.step_offset
+    )
 
-    print(f"Training set:   {len(train_ds)} pairs")
-    print(f"Validation set: {len(val_ds)} pairs")
-    print(f"Test set:       {len(test_ds)} pairs")
+    print(f"\n[Dataset Statistics]")
+    print(f"   Training pairs:   {len(train_ds)}")
+    print(f"   Validation pairs: {len(val_ds)}")
+    print(f"   Test pairs:       {len(test_ds)}")
+    print(f"   Prediction horizon: {args.step_offset} steps = {args.step_offset * 6}h")
 
     # Create dataloaders
     train_loader = DataLoader(
@@ -119,19 +147,26 @@ def main() -> None:
     )
 
     # Infer grid size from the first sample
-    sample_x, _ = train_ds[0]
+    sample_x, sample_y = train_ds[0]
     h, w, c = sample_x.shape
-    if c != NUM_CHANNELS:
-        raise ValueError(f"Expected {NUM_CHANNELS} channels, got {c}")
+    h_y, w_y, c_y = sample_y.shape
     
-    print(f"\nGrid size: H={h}, W={w}, C={c}")
+    if c != 2 or c_y != 2:
+        raise ValueError(f"Expected 2 channels, got input: {c}, target: {c_y}")
+    if (h, w) != (h_y, w_y):
+        raise ValueError(f"Shape mismatch: input {(h,w)} vs target {(h_y,w_y)}")
+    
+    print(f"\n[Grid Configuration]")
+    print(f"   Input shape:  {h} × {w} × {c} (lat × lon × channels)")
+    print(f"   Output shape: {h_y} × {w_y} × {c_y} (lat × lon × channels)")
+    print(f"   Variables: Z500, T850")
 
     # Create model
     model = ViTProcessor(
         ViTProcessorConfig(
             grid_size=(h, w),
-            in_channels=NUM_CHANNELS,
-            out_channels=NUM_CHANNELS,
+            in_channels=2,
+            out_channels=2,
             embed_dim=256,
             depth=6,
             num_heads=4,
@@ -141,7 +176,9 @@ def main() -> None:
     # Count parameters
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Model parameters: {total_params:,} total, {trainable_params:,} trainable")
+    print(f"\n[Model Statistics]")
+    print(f"   Total parameters:     {total_params:,}")
+    print(f"   Trainable parameters: {trainable_params:,}")
 
     # Optimizer
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
@@ -154,13 +191,24 @@ def main() -> None:
     # Checkpoint directory
     ckpt_dir = Path("runs/processor/checkpoints")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = Path("runs/processor")
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    # Training log CSV
+    log_path = log_dir / "train_log.csv"
+    log_file = open(log_path, "w", newline="")
+    log_writer = csv.writer(log_file)
+    log_writer.writerow(["epoch", "train_loss", "val_loss", "train_rmse", "val_rmse", "lr"])
 
     print(f"\n{'='*70}")
-    print("Training Processor")
+    print("[Training Processor on Global 24-Hour Prediction]")
+    print(f"{'='*70}")
+    print(f"Epochs: {args.epochs} | Batch Size: {args.batch_size} | LR: {args.lr}")
+    print(f"Early Stopping Patience: {args.early_stopping_patience}")
     print(f"{'='*70}\n")
 
     best_val_loss = float('inf')
-    patience = 10
+    best_epoch = 0
     patience_counter = 0
 
     for epoch in range(1, args.epochs + 1):
@@ -168,21 +216,22 @@ def main() -> None:
         train_losses = []
         train_rmses = []
 
-        for batch_idx, (x_t, x_t1) in enumerate(train_loader):
+        for batch_idx, (x_t, x_t_plus_24h) in enumerate(train_loader):
             x_t = x_t.to(device)
-            x_t1 = x_t1.to(device)
+            x_t_plus_24h = x_t_plus_24h.to(device)
 
             # Forward pass
             x_pred = model(x_t)
 
             # Loss and backward
-            loss = _compute_mse(x_pred, x_t1)
+            loss = _compute_mse(x_pred, x_t_plus_24h)
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
 
             # Metrics
-            rmse = _compute_rmse(x_pred, x_t1)
+            rmse = _compute_rmse(x_pred, x_t_plus_24h)
             train_losses.append(loss.item())
             train_rmses.append(rmse)
 
@@ -198,21 +247,36 @@ def main() -> None:
 
         # Learning rate scheduling
         scheduler.step(val_loss)
+        current_lr = optimizer.param_groups[0]['lr']
 
         train_loss_mean = float(np.mean(train_losses))
         train_rmse_mean = float(np.mean(train_rmses))
 
+        # Log metrics
+        log_writer.writerow([
+            epoch,
+            f"{train_loss_mean:.6f}",
+            f"{val_loss:.6f}",
+            f"{train_rmse_mean:.6f}",
+            f"{val_rmse:.6f}",
+            f"{current_lr:.2e}"
+        ])
+        log_file.flush()
+
+        # Print progress
         print(
-            f"\nEpoch {epoch:3d} | "
-            f"Train Loss: {train_loss_mean:.6f} | Train RMSE: {train_rmse_mean:.6f} | "
-            f"Val Loss: {val_loss:.6f} | Val RMSE: {val_rmse:.6f}"
+            f"Epoch {epoch:3d}/{args.epochs:3d} | "
+            f"Loss: {train_loss_mean:.6f} → {val_loss:.6f} | "
+            f"RMSE: {train_rmse_mean:.6f} → {val_rmse:.6f} | "
+            f"LR: {current_lr:.2e}"
         )
 
         # Checkpointing with early stopping
         if val_loss < best_val_loss:
             best_val_loss = val_loss
+            best_epoch = epoch
             patience_counter = 0
-            ckpt_path = ckpt_dir / f"best_checkpoint.pt"
+            ckpt_path = ckpt_dir / "best.pt"
             torch.save(
                 {
                     "epoch": epoch,
@@ -223,20 +287,23 @@ def main() -> None:
                 },
                 ckpt_path,
             )
-            print(f"✓ Best checkpoint saved: {ckpt_path}")
+            print(f"   [SAVED] Best model saved (val_loss: {val_loss:.6f})")
         else:
             patience_counter += 1
-            if patience_counter >= patience:
-                print(f"\nEarly stopping triggered after {patience} epochs without improvement.")
+            print(f"   [WARNING] No improvement ({patience_counter}/{args.early_stopping_patience})")
+            if patience_counter >= args.early_stopping_patience:
+                print(f"\n[EARLY STOPPING] Triggered after {args.early_stopping_patience} epochs without improvement.")
                 break
 
+    log_file.close()
+
     print(f"\n{'='*70}")
-    print("Training Complete")
+    print("[Training Complete]")
     print(f"{'='*70}\n")
 
     # Evaluate on test set with best model
-    print("Loading best model and evaluating on test set...")
-    best_ckpt = torch.load(ckpt_dir / "best_checkpoint.pt")
+    print("[Evaluating best model on test set...]")
+    best_ckpt = torch.load(ckpt_dir / "best.pt", map_location=device)
     model.load_state_dict(best_ckpt["model_state"])
     
     test_loss, test_rmse = _evaluate_val(model, test_loader, device)
@@ -244,15 +311,20 @@ def main() -> None:
 
     # Save final metrics
     metrics = {
-        "best_val_loss": best_val_loss,
-        "test_loss": test_loss,
-        "test_rmse": test_rmse,
+        "best_val_loss": float(best_val_loss),
+        "best_epoch": int(best_epoch),
+        "test_loss": float(test_loss),
+        "test_rmse": float(test_rmse),
+        "total_epochs_trained": epoch,
+        "timestamp": datetime.now().isoformat(),
     }
-    metrics_path = ckpt_dir / "metrics.json"
-    import json
+    metrics_path = log_dir / "metrics.json"
     with open(metrics_path, "w") as f:
         json.dump(metrics, f, indent=2)
-    print(f"\nMetrics saved to {metrics_path}")
+    
+    print(f"\n[OK] Metrics saved to {metrics_path}")
+    print(f"[OK] Training log saved to {log_path}")
+    print(f"[OK] Best model saved to {ckpt_dir / 'best.pt'}")
 
 
 if __name__ == "__main__":
