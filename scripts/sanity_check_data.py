@@ -40,12 +40,12 @@ def _save_debug_images(
     out_dir.mkdir(parents=True, exist_ok=True)
     x_t_np = x_t.cpu().numpy()
     x_obs_np = x_obs.cpu().numpy()
-    mask_np = mask.cpu().numpy()[:, :, 0]
+    mask_np = mask.cpu().numpy()
 
     for i, var in enumerate(VARIABLES):
         plt.imsave(out_dir / f"{var}_true.png", x_t_np[:, :, i], cmap="viridis")
         plt.imsave(out_dir / f"{var}_obs.png", x_obs_np[:, :, i], cmap="viridis")
-        plt.imsave(out_dir / f"{var}_mask.png", mask_np, cmap="gray")
+        plt.imsave(out_dir / f"{var}_mask.png", mask_np[:, :, i], cmap="gray")
 
 
 def main() -> None:

@@ -11,7 +11,7 @@ def test_shapes_and_dtypes() -> None:
     x_obs, mask = gen(x_t)
 
     assert x_obs.shape == x_t.shape
-    assert mask.shape == (8, 9, 1)
+    assert mask.shape == (8, 9, 2)
     assert x_obs.dtype == torch.float32
     assert mask.dtype == torch.bool
 
@@ -22,7 +22,8 @@ def test_point_sampling_count() -> None:
     gen = SyntheticObservationGenerator(config)
     _x_obs, mask = gen(x_t)
 
-    assert int(mask.sum().item()) == 5
+    # Each channel has num_points observed locations.
+    assert int(mask.sum().item()) == 5 * 2
 
 
 def test_block_masking_count() -> None:
@@ -33,7 +34,7 @@ def test_block_masking_count() -> None:
     _x_obs, mask = gen(x_t)
 
     # Assumes a single block with no overlap/clipping.
-    expected_ones = h * w - (2 * 3)
+    expected_ones = (h * w - (2 * 3)) * 2
     assert int(mask.sum().item()) == expected_ones
 
 

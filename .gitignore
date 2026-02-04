@@ -9,13 +9,9 @@ __pycache__/
 # Virtual environments
 .venv/
 
-# Data and outputs
-data/
-runs/
-
-# Numpy data
-*.npy
-*.npz
+# Model checkpoints (keep best.pt)
+*.pt
+!best.pt
 
 # OS
 .DS_Store
