@@ -106,13 +106,14 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--patch-size", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--obs-density", type=float, default=0.5)
     parser.add_argument("--block-size", type=int, nargs=2, default=(8, 8))
     parser.add_argument("--p-block", type=float, default=0.5)
     parser.add_argument("--noise-std", type=float, default=0.0)
     parser.add_argument("--cache-size", type=int, default=16)
-    parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder/overfit_debug"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder_europe/overfit_debug"))
     parser.add_argument("--stats-path", type=Path, default=None)
     args = parser.parse_args()
 
@@ -149,6 +150,7 @@ def main() -> None:
             grid_size=(h, w),
             in_channels=15,
             out_channels=c_out,
+            patch_size=args.patch_size,
         )
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)

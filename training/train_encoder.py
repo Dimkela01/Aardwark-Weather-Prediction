@@ -183,6 +183,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--patch-size", type=int, default=2)
+    parser.add_argument("--run-name", type=str, default="encoder_europe")
     parser.add_argument("--obs-density", type=float, default=0.5)
     parser.add_argument("--block-size", type=int, nargs=2, default=(8, 8))
     parser.add_argument("--p-block", type=float, default=0.5)
@@ -245,14 +247,15 @@ def main() -> None:
             grid_size=(h, w),
             in_channels=15,
             out_channels=c_out,
+            patch_size=args.patch_size,
         )
     ).to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
-    run_dir = Path("runs/encoder/checkpoints")
+    run_dir = Path("runs") / args.run_name / "checkpoints"
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_path = Path("runs/encoder/train_log.csv")
+    log_path = Path("runs") / args.run_name / "train_log.csv"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not log_path.exists():
@@ -458,7 +461,7 @@ def main() -> None:
             for name, (rmse, eff_density) in rmse_by_density.items()
         },
     }
-    summary_path = Path("runs/encoder/density_summary.json")
+    summary_path = Path("runs") / args.run_name / "density_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     with summary_path.open("w") as f:
         json.dump(density_summary, f, indent=2)

@@ -20,6 +20,7 @@ class ViTEncoderConfig:
     grid_size: Tuple[int, int]
     in_channels: int
     out_channels: int
+    patch_size: int = 2
     embed_dim: int = 192
     depth: int = 4
     num_heads: int = 3
@@ -28,7 +29,7 @@ class ViTEncoderConfig:
 
 
 class ViTEncoder(nn.Module):
-    """Tiny ViT encoder with 1x1 patches (token per grid cell).
+    """Tiny ViT encoder with patchified tokens.
 
     Args:
         config: ViTEncoderConfig with fixed grid_size (H, W).
@@ -38,11 +39,18 @@ class ViTEncoder(nn.Module):
         super().__init__()
         self.config = config
         h, w = config.grid_size
+        p = config.patch_size
+        if h % p != 0 or w % p != 0:
+            raise ValueError(
+                f"Grid size {(h, w)} must be divisible by patch_size={p}."
+            )
+        self.patch_size = p
+        h_p, w_p = h // p, w // p
 
-        self.input_proj = nn.Linear(config.in_channels, config.embed_dim)
+        self.input_proj = nn.Linear(config.in_channels * p * p, config.embed_dim)
 
         # Learnable positional embeddings, precomputed once (no per-forward view).
-        self.pos_embed = nn.Parameter(torch.zeros(1, h * w, config.embed_dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, h_p * w_p, config.embed_dim))
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=config.embed_dim,
@@ -54,7 +62,7 @@ class ViTEncoder(nn.Module):
             norm_first=True,
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=config.depth)
-        self.output_proj = nn.Linear(config.embed_dim, config.out_channels)
+        self.output_proj = nn.Linear(config.embed_dim, config.out_channels * p * p)
 
         self._reset_parameters()
 
@@ -81,10 +89,21 @@ class ViTEncoder(nn.Module):
                 f"Input grid size {(h, w)} does not match config {self.config.grid_size}"
             )
 
-        tokens = x.view(b, h * w, -1)
+        p = self.patch_size
+        h_p, w_p = h // p, w // p
+        # (B, H, W, C) -> (B, H/p, W/p, p, p, C) -> (B, N, p*p*C)
+        tokens = (
+            x.reshape(b, h_p, p, w_p, p, -1)
+            .permute(0, 1, 3, 2, 4, 5)
+            .reshape(b, h_p * w_p, -1)
+        )
         tokens = self.input_proj(tokens)
         tokens = tokens + self.pos_embed
         tokens = self.encoder(tokens)
         out = self.output_proj(tokens)
-        out = out.view(b, h, w, -1)
+        out = (
+            out.reshape(b, h_p, w_p, p, p, -1)
+            .permute(0, 1, 3, 2, 4, 5)
+            .reshape(b, h, w, -1)
+        )
         return out

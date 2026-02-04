@@ -121,9 +121,9 @@ def plot_density_summary(summary_path: Path, out_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--log-path", type=Path, default=Path("runs/encoder/train_log.csv"))
-    parser.add_argument("--summary-path", type=Path, default=Path("runs/encoder/density_summary.json"))
-    parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder/plots"))
+    parser.add_argument("--log-path", type=Path, default=Path("runs/encoder_europe/train_log.csv"))
+    parser.add_argument("--summary-path", type=Path, default=Path("runs/encoder_europe/density_summary.json"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder_europe/plots"))
     args = parser.parse_args()
 
     _ensure_out_dir(args.out_dir)
