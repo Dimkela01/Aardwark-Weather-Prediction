@@ -37,6 +37,8 @@ class ERA5Dataset(Dataset):
             is not provided.
         suffix: File suffix to match when scanning data_dir (default: ".npy").
         normalization: Per-variable mean/std used for normalization.
+        npz_key: Optional key to select a specific array from .npz files.
+        transpose: Whether to transpose (lon, lat, C) -> (lat, lon, C).
 
     Returns:
         x_t, x_t_plus_1 tensors with shape (H, W, C) in torch.float32.
@@ -48,16 +50,26 @@ class ERA5Dataset(Dataset):
         data_dir: Optional[str] = None,
         suffix: str = ".npy",
         normalization: Optional[NormalizationStats] = None,
+        npz_key: Optional[str] = None,
+        transpose: bool = True,
+        step_offset: int = 1,
     ) -> None:
         if file_paths is None:
             if data_dir is None:
                 raise ValueError("Provide either file_paths or data_dir.")
             file_paths = self._scan_dir(data_dir, suffix)
-        if len(file_paths) < 2:
-            raise ValueError("Need at least 2 timesteps to form pairs.")
+        if step_offset < 1:
+            raise ValueError("step_offset must be >= 1.")
+        if len(file_paths) <= step_offset:
+            raise ValueError(
+                f"Need at least {step_offset + 1} timesteps to form pairs."
+            )
 
         self.file_paths: List[str] = list(file_paths)
         self.normalization = normalization
+        self.npz_key = npz_key
+        self.transpose = transpose
+        self.step_offset = step_offset
 
         if normalization is not None:
             if len(normalization.mean) != 2 or len(normalization.std) != 2:
@@ -77,7 +89,7 @@ class ERA5Dataset(Dataset):
         return paths
 
     @staticmethod
-    def _load_array(path: str) -> np.ndarray:
+    def _load_array(path: str, npz_key: Optional[str], transpose: bool) -> np.ndarray:
         """Load array from .npy or .npz file.
 
         For .npz, uses the first array in the archive.
@@ -87,12 +99,17 @@ class ERA5Dataset(Dataset):
             with np.load(path) as data:
                 if len(data.files) == 0:
                     raise ValueError(f"Empty npz archive: {path}")
-                arr = data[data.files[0]]
-                # Transpose from (lon, lat, C) to (lat, lon, C)
-                return np.transpose(arr, (1, 0, 2))
-        arr = np.load(path)
-        # Transpose from (lon, lat, C) to (lat, lon, C)
-        return np.transpose(arr, (1, 0, 2))
+                if npz_key is not None:
+                    if npz_key not in data:
+                        raise KeyError(f"Key '{npz_key}' not found in {path}")
+                    arr = data[npz_key]
+                else:
+                    arr = data[data.files[0]]
+        else:
+            arr = np.load(path)
+        if transpose:
+            return np.transpose(arr, (1, 0, 2))
+        return arr
 
     def _normalize(self, x: np.ndarray) -> np.ndarray:
         """Apply per-variable normalization (x - mean) / std."""
@@ -103,14 +120,14 @@ class ERA5Dataset(Dataset):
         return (x - mean) / std
 
     def __len__(self) -> int:  # type: ignore[override]
-        return len(self.file_paths) - 1
+        return len(self.file_paths) - self.step_offset
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:  # type: ignore[override]
         path_t = self.file_paths[idx]
-        path_t1 = self.file_paths[idx + 1]
+        path_t1 = self.file_paths[idx + self.step_offset]
 
-        x_t = self._load_array(path_t)
-        x_t1 = self._load_array(path_t1)
+        x_t = self._load_array(path_t, self.npz_key, self.transpose)
+        x_t1 = self._load_array(path_t1, self.npz_key, self.transpose)
 
         x_t = self._normalize(x_t)
         x_t1 = self._normalize(x_t1)

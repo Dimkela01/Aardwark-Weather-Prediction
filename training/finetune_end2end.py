@@ -149,13 +149,24 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--patch-size", type=int, default=2)
+    parser.add_argument("--run-name", type=str, default="finetune_europe")
     parser.add_argument("--obs-density", type=float, default=0.3)
     parser.add_argument("--block-size", type=int, nargs=2, default=(6, 6))
     parser.add_argument("--p-block", type=float, default=0.5)
     parser.add_argument("--noise-std", type=float, default=0.05)
+    parser.add_argument("--freeze-encoder", action="store_true")
     parser.add_argument("--freeze-processor", action="store_true")
     parser.add_argument("--rollout-k", type=int, default=2)
     parser.add_argument("--rollout-step-hours", type=int, default=24)
+    parser.add_argument("--t0-loss-weight", type=float, default=0.2)
+    parser.add_argument("--obs-density-start", type=float, default=None)
+    parser.add_argument("--obs-density-end", type=float, default=None)
+    parser.add_argument("--p-block-start", type=float, default=None)
+    parser.add_argument("--p-block-end", type=float, default=None)
+    parser.add_argument("--noise-std-start", type=float, default=None)
+    parser.add_argument("--noise-std-end", type=float, default=None)
+    parser.add_argument("--ramp-epochs", type=int, default=0)
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -196,6 +207,7 @@ def main() -> None:
             grid_size=(h, w),
             in_channels=15,
             out_channels=c_out,
+            patch_size=args.patch_size,
         )
     ).to(device)
 
@@ -217,25 +229,54 @@ def main() -> None:
     if args.freeze_processor:
         for p in processor.parameters():
             p.requires_grad = False
+    if args.freeze_encoder:
+        for p in encoder.parameters():
+            p.requires_grad = False
 
     params = list(encoder.parameters()) + [p for p in processor.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr)
 
-    obs_config = ObservationConfig(
-        num_points=max(1, int(args.obs_density * h * w)),
-        block_size=tuple(args.block_size),
-        p_point=1.0,
-        p_block=args.p_block,
-        noise_std=args.noise_std,
-    )
-    obs_generator = SyntheticObservationGenerator(obs_config)
+    def _interp(start: float, end: float, frac: float) -> float:
+        return start + (end - start) * frac
+
+    def _obs_config_for_epoch(epoch_idx: int) -> ObservationConfig:
+        if args.ramp_epochs and args.ramp_epochs > 1:
+            frac = min(1.0, float(epoch_idx - 1) / float(args.ramp_epochs - 1))
+        else:
+            frac = 1.0
+
+        density = args.obs_density
+        p_block = args.p_block
+        noise_std = args.noise_std
+
+        if args.obs_density_start is not None and args.obs_density_end is not None:
+            density = _interp(args.obs_density_start, args.obs_density_end, frac)
+        if args.p_block_start is not None and args.p_block_end is not None:
+            p_block = _interp(args.p_block_start, args.p_block_end, frac)
+        if args.noise_std_start is not None and args.noise_std_end is not None:
+            noise_std = _interp(args.noise_std_start, args.noise_std_end, frac)
+
+        return ObservationConfig(
+            num_points=max(1, int(density * h * w)),
+            block_size=tuple(args.block_size),
+            p_point=1.0,
+            p_block=p_block,
+            noise_std=noise_std,
+        )
+
+    obs_generator = SyntheticObservationGenerator(_obs_config_for_epoch(1))
     lag_mixer = LagMixer(lag_count=3)
 
-    def run_epoch(loader: DataLoader, train: bool) -> tuple[float, float]:
+    def run_epoch(
+        loader: DataLoader, train: bool, obs_generator: SyntheticObservationGenerator
+    ) -> tuple[float, float, float, float, float]:
         encoder.train(train)
         processor.train(train and not args.freeze_processor)
         losses = []
         mses = []
+        t0_mses = []
+        t0_proc_mses = []
+        gt_step_mses = []
 
         for x_in_lags, y_seq in loader:
             x_in_lags = x_in_lags.to(device)
@@ -259,7 +300,18 @@ def main() -> None:
 
             # Compute MSE over rollout steps (exclude t0)
             mse = torch.mean((y_pred_seq[:, 1:] - y_seq[:, 1:]) ** 2)
-            loss = mse
+            t0_mse = torch.mean((y_hat_t0 - y_seq[:, 0]) ** 2)
+            loss = mse + args.t0_loss_weight * t0_mse
+
+            # Processor-space t0 mismatch (diagnostic)
+            y0_proc_true = _normalize(_denormalize(y_seq[:, 0], target_stats), processor_stats)
+            y0_proc_true = encoder_to_processor(y0_proc_true)
+            t0_proc_mse = torch.mean((y_hat_proc - y0_proc_true) ** 2)
+
+            # Processor one-step error when fed ground truth t0
+            y1_proc_pred = processor(y0_proc_true)
+            y1_proc_pred = y1_proc_pred.permute(0, 2, 1, 3)  # (B, H, W, 2)
+            gt_step_mse = torch.mean((y1_proc_pred - y_seq[:, 1]) ** 2)
 
             if train:
                 optimizer.zero_grad()
@@ -268,18 +320,36 @@ def main() -> None:
 
             losses.append(loss.item())
             mses.append(mse.item())
+            t0_mses.append(t0_mse.item())
+            t0_proc_mses.append(t0_proc_mse.item())
+            gt_step_mses.append(gt_step_mse.item())
 
         mean_loss = float(np.mean(losses))
         mean_mse = float(np.mean(mses))
         rmse = float(np.sqrt(mean_mse))
-        return mean_loss, rmse
+        t0_rmse = float(np.sqrt(float(np.mean(t0_mses))))
+        t0_proc_rmse = float(np.sqrt(float(np.mean(t0_proc_mses))))
+        gt_step_rmse = float(np.sqrt(float(np.mean(gt_step_mses))))
+        return mean_loss, rmse, t0_rmse, t0_proc_rmse, gt_step_rmse
 
-    run_dir = Path("runs/finetune/checkpoints")
+    run_dir = Path("runs") / args.run_name / "checkpoints"
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_path = Path("runs/finetune/train_log.csv")
+    log_path = Path("runs") / args.run_name / "train_log.csv"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    header = ["epoch", "train_loss", "val_loss", "train_rmse", "val_rmse"]
+    header = [
+        "epoch",
+        "train_loss",
+        "val_loss",
+        "train_rmse",
+        "val_rmse",
+        "train_t0_rmse",
+        "val_t0_rmse",
+        "train_t0_proc_rmse",
+        "val_t0_proc_rmse",
+        "train_gt_step_rmse",
+        "val_gt_step_rmse",
+    ]
     if log_path.exists():
         with log_path.open("r") as f:
             first = f.readline().strip()
@@ -293,11 +363,19 @@ def main() -> None:
     best_val = float("inf")
 
     for epoch in range(1, args.epochs + 1):
-        train_loss, train_rmse = run_epoch(train_loader, train=True)
-        val_loss, val_rmse = run_epoch(val_loader, train=False)
+        obs_generator = SyntheticObservationGenerator(_obs_config_for_epoch(epoch))
+        train_loss, train_rmse, train_t0_rmse, train_t0_proc_rmse, train_gt_step_rmse = run_epoch(
+            train_loader, train=True, obs_generator=obs_generator
+        )
+        val_loss, val_rmse, val_t0_rmse, val_t0_proc_rmse, val_gt_step_rmse = run_epoch(
+            val_loader, train=False, obs_generator=obs_generator
+        )
         print(
             f"Epoch {epoch:03d} | train_loss {train_loss:.6f} | val_loss {val_loss:.6f} "
-            f"| train_rmse {train_rmse:.6f} | val_rmse {val_rmse:.6f}"
+            f"| train_rmse {train_rmse:.6f} | val_rmse {val_rmse:.6f} "
+            f"| train_t0_rmse {train_t0_rmse:.6f} | val_t0_rmse {val_t0_rmse:.6f} "
+            f"| train_t0_proc_rmse {train_t0_proc_rmse:.6f} | val_t0_proc_rmse {val_t0_proc_rmse:.6f} "
+            f"| train_gt_step_rmse {train_gt_step_rmse:.6f} | val_gt_step_rmse {val_gt_step_rmse:.6f}"
         )
 
         with log_path.open("a", newline="") as f:
@@ -309,6 +387,12 @@ def main() -> None:
                     f"{val_loss:.6f}",
                     f"{train_rmse:.6f}",
                     f"{val_rmse:.6f}",
+                    f"{train_t0_rmse:.6f}",
+                    f"{val_t0_rmse:.6f}",
+                    f"{train_t0_proc_rmse:.6f}",
+                    f"{val_t0_proc_rmse:.6f}",
+                    f"{train_gt_step_rmse:.6f}",
+                    f"{val_gt_step_rmse:.6f}",
                 ]
             )
 

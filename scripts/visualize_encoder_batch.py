@@ -107,11 +107,12 @@ def main() -> None:
     parser.add_argument("--suffix", type=str, default=".npz")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--patch-size", type=int, default=2)
     parser.add_argument("--obs-density", type=float, default=0.2)
     parser.add_argument("--block-size", type=int, nargs=2, default=(6, 6))
     parser.add_argument("--p-block", type=float, default=0.5)
     parser.add_argument("--noise-std", type=float, default=0.05)
-    parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder/visuals"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder_europe/visuals"))
     parser.add_argument("--num-samples", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
@@ -138,6 +139,7 @@ def main() -> None:
             grid_size=(h, w),
             in_channels=15,
             out_channels=c_out,
+            patch_size=args.patch_size,
         )
     ).to(device)
 
