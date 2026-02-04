@@ -1,0 +1,24 @@
+{
+  "densities": {
+    "dense": 0.4,
+    "medium": 0.1,
+    "sparse": 0.020000000000000004
+  },
+  "results": {
+    "dense": {
+      "rmse": 0.1282790560725626,
+      "effective_density": 0.3992097455557886,
+      "expected_effective_density": 0.3992
+    },
+    "medium": {
+      "rmse": 0.35639103256411603,
+      "effective_density": 0.09980054048227739,
+      "expected_effective_density": 0.0998
+    },
+    "sparse": {
+      "rmse": 0.6872014180644528,
+      "effective_density": 0.019959863945637105,
+      "expected_effective_density": 0.019960000000000006
+    }
+  }
+}

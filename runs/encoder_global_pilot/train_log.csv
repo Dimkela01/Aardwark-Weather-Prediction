@@ -1,0 +1,3 @@
+epoch,train_loss,train_rmse,train_eff_density_mslp,train_eff_density_t2m,train_eff_density_tcwv,train_eff_density_overall,val_loss,val_rmse,val_eff_density_mslp,val_eff_density_t2m,val_eff_density_tcwv,val_eff_density_overall
+1,0.113473,0.291502,0.499254,0.499226,0.499232,0.499237,0.048785,0.220414,0.499238,0.499226,0.499238,0.499234
+2,0.043974,0.209290,0.499262,0.499263,0.499232,0.499252,0.039202,0.197522,0.499255,0.499226,0.499241,0.499241
