@@ -1,0 +1,1 @@
+epoch,train_loss,val_loss,train_rmse,val_rmse,train_t0_rmse,val_t0_rmse,train_t0_proc_rmse,val_t0_proc_rmse,train_gt_step_rmse,val_gt_step_rmse

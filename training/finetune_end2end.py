@@ -1,19 +1,29 @@
 """End-to-end fine-tuning: encoder + processor rollout.
 
 Pipeline:
+- Training pairs are built per t0 with complete history and future:
+    inputs: {t0-6h, t0-12h, t0-24h} for 3 input vars -> (3, H, W, 3)
+    targets: {t0, t0+24h, ..., t0+K*24h} for 2 target vars -> (K+1, H, W, 2)
 - Load lagged inputs and target sequence (t0..tK).
 - Mix lags per variable, apply sparse observations.
 - Encoder predicts y_hat_t0 (Z500/T850).
 - Transpose encoder output for processor input.
-- Roll out K steps with processor (daily by default).
-- Compute MSE on rollout targets.
+- Roll out K steps with processor (1 day ahead by default).
+- Compute MSE on rollout targets (matches processor 1-step loss when K=1).
 """
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+import types
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 import argparse
 import csv
-from pathlib import Path
 from typing import Tuple
 
 import numpy as np
@@ -24,7 +34,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from data.multilag_dataset import MultiLagRolloutDataset
+from data.end2end_dataset import build_end2end_datasets
 from data.era5_dataset import NormalizationStats
 from data.synthetic_observations import ObservationConfig, SyntheticObservationGenerator
 from models.vit_encoder import ViTEncoder, ViTEncoderConfig
@@ -96,20 +106,54 @@ def _rollout(
 @contextmanager
 def _safe_torch_load():
     original_windows_path = None
+    original_posix_path = None
+    original_local_module = None
+    injected_local = False
     if sys.platform != "win32":
         # Allow WindowsPath to unpickle on non-Windows by aliasing to PosixPath.
         original_windows_path = getattr(pathlib, "WindowsPath", None)
         pathlib.WindowsPath = pathlib.PosixPath  # type: ignore[assignment]
+    else:
+        # Allow PosixPath pickles to load on Windows by aliasing to WindowsPath.
+        original_posix_path = pathlib.PosixPath
+        pathlib.PosixPath = pathlib.WindowsPath  # type: ignore[assignment]
+
+    if "pathlib._local" in sys.modules:
+        original_local_module = sys.modules["pathlib._local"]
+    else:
+        local_mod = types.ModuleType("pathlib._local")
+        local_mod.Path = pathlib.Path
+        local_mod.PosixPath = pathlib.PosixPath
+        local_mod.WindowsPath = pathlib.WindowsPath
+        sys.modules["pathlib._local"] = local_mod
+        injected_local = True
 
     try:
         if hasattr(torch.serialization, "safe_globals"):
-            with torch.serialization.safe_globals([pathlib.WindowsPath, pathlib.PosixPath]):
+            allowed = [pathlib.WindowsPath, pathlib.PosixPath]
+            local_mod = sys.modules.get("pathlib._local")
+            if local_mod is not None:
+                allowed.extend(
+                    [
+                        getattr(local_mod, "Path", None),
+                        getattr(local_mod, "PosixPath", None),
+                        getattr(local_mod, "WindowsPath", None),
+                    ]
+                )
+            allowed = [item for item in allowed if item is not None]
+            with torch.serialization.safe_globals(allowed):
                 yield
         else:
             yield
     finally:
         if original_windows_path is not None:
             pathlib.WindowsPath = original_windows_path  # type: ignore[assignment]
+        if original_posix_path is not None:
+            pathlib.PosixPath = original_posix_path  # type: ignore[assignment]
+        if injected_local:
+            del sys.modules["pathlib._local"]
+        elif original_local_module is not None:
+            sys.modules["pathlib._local"] = original_local_module
 
 
 def _load_state_dict(path: Path, device: torch.device, label: str) -> dict:
@@ -137,13 +181,39 @@ def _load_state_dict(path: Path, device: torch.device, label: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train-dir", type=Path, required=True)
-    parser.add_argument("--val-dir", type=Path, required=True)
+    parser.add_argument(
+        "--train-dir",
+        type=Path,
+        default=Path("data/train_global"),
+        help="Training data directory with 6-hourly .npz files.",
+    )
+    parser.add_argument(
+        "--val-dir",
+        type=Path,
+        default=Path("data/val_global"),
+        help="Validation data directory with 6-hourly .npz files.",
+    )
     parser.add_argument("--suffix", type=str, default=".npz")
-    parser.add_argument("--encoder-stats", type=Path, required=True)
-    parser.add_argument("--processor-stats", type=Path, required=True)
-    parser.add_argument("--encoder-ckpt", type=Path, required=True)
-    parser.add_argument("--processor-ckpt", type=Path, required=True)
+    parser.add_argument(
+        "--encoder-stats",
+        type=Path,
+        default=Path("data/encoder_normalization_stats_global.npz"),
+    )
+    parser.add_argument(
+        "--processor-stats",
+        type=Path,
+        default=Path("data/normalization_stats_global.npz"),
+    )
+    parser.add_argument(
+        "--encoder-ckpt",
+        type=Path,
+        default=Path("runs/encoder_global_obs04_noise01/checkpoints/best.pt"),
+    )
+    parser.add_argument(
+        "--processor-ckpt",
+        type=Path,
+        default=Path("runs/processor_global_trial/checkpoints/best_checkpoint.pt"),
+    )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -157,9 +227,9 @@ def main() -> None:
     parser.add_argument("--noise-std", type=float, default=0.05)
     parser.add_argument("--freeze-encoder", action="store_true")
     parser.add_argument("--freeze-processor", action="store_true")
-    parser.add_argument("--rollout-k", type=int, default=2)
+    parser.add_argument("--rollout-k", type=int, default=1)
     parser.add_argument("--rollout-step-hours", type=int, default=24)
-    parser.add_argument("--t0-loss-weight", type=float, default=0.2)
+    parser.add_argument("--t0-loss-weight", type=float, default=0.0)
     parser.add_argument("--obs-density-start", type=float, default=None)
     parser.add_argument("--obs-density-end", type=float, default=None)
     parser.add_argument("--p-block-start", type=float, default=None)
@@ -174,16 +244,9 @@ def main() -> None:
     input_stats, target_stats = _load_encoder_stats(args.encoder_stats)
     processor_stats = _load_processor_stats(args.processor_stats)
 
-    train_ds = MultiLagRolloutDataset(
-        data_dir=args.train_dir.as_posix(),
-        suffix=args.suffix,
-        input_norm=input_stats,
-        target_norm=target_stats,
-        rollout_steps=args.rollout_k,
-        rollout_step_hours=args.rollout_step_hours,
-    )
-    val_ds = MultiLagRolloutDataset(
-        data_dir=args.val_dir.as_posix(),
+    train_ds, val_ds = build_end2end_datasets(
+        train_dir=args.train_dir,
+        val_dir=args.val_dir,
         suffix=args.suffix,
         input_norm=input_stats,
         target_norm=target_stats,

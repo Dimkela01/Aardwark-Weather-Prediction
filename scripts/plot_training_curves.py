@@ -1,6 +1,6 @@
-"""Plot encoder training curves and density summary.
+"""Plot training curves and density summary.
 
-Uses seaborn styling. Outputs PNGs into runs/encoder/plots/.
+Uses seaborn styling. Outputs PNGs into runs/<run>/plots/.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ def plot_training_curves(log_path: Path, out_dir: Path) -> None:
     plt.figure(figsize=(8, 4))
     sns.lineplot(data=df, x="epoch", y="train_loss", label="train_loss")
     sns.lineplot(data=df, x="epoch", y="val_loss", label="val_loss")
-    plt.title("Encoder Loss")
+    plt.title("Training Loss")
     plt.tight_layout()
     plt.savefig(out_dir / "loss_curve.png", dpi=150)
     plt.close()
@@ -35,7 +35,7 @@ def plot_training_curves(log_path: Path, out_dir: Path) -> None:
     plt.figure(figsize=(8, 4))
     sns.lineplot(data=df, x="epoch", y="train_rmse", label="train_rmse")
     sns.lineplot(data=df, x="epoch", y="val_rmse", label="val_rmse")
-    plt.title("Encoder RMSE")
+    plt.title("Training RMSE")
     plt.tight_layout()
     plt.savefig(out_dir / "rmse_curve.png", dpi=150)
     plt.close()
