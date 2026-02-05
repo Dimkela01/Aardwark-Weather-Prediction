@@ -12,6 +12,7 @@ __pycache__/
 # Model checkpoints (keep best.pt)
 *.pt
 !best.pt
+!best_checkpoint.pt
 
 # OS
 .DS_Store

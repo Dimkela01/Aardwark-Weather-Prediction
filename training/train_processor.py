@@ -87,6 +87,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--log-every", type=int, default=0, help="Log train metrics every N batches")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--stats-path",
@@ -208,7 +209,7 @@ def main() -> None:
         train_losses = []
         train_rmses = []
 
-        for x_t, x_t1 in train_loader:
+        for batch_idx, (x_t, x_t1) in enumerate(train_loader, start=1):
             x_t = x_t.to(device)
             x_t1 = x_t1.to(device)
 
@@ -221,6 +222,14 @@ def main() -> None:
             rmse = _compute_rmse(x_pred, x_t1)
             train_losses.append(loss.item())
             train_rmses.append(rmse)
+
+            if args.log_every and batch_idx % args.log_every == 0:
+                train_loss_mean = float(np.mean(train_losses))
+                train_rmse_mean = float(np.mean(train_rmses))
+                print(
+                    f"Epoch {epoch:3d} | Batch {batch_idx:4d}/{len(train_loader):4d} | "
+                    f"Train Loss: {train_loss_mean:.6f} | Train RMSE: {train_rmse_mean:.6f}"
+                )
 
         val_loss, val_rmse = _evaluate_val(model, val_loader, device)
         scheduler.step(val_loss)
