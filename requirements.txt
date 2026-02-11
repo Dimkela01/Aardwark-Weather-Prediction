@@ -2,6 +2,7 @@ numpy
 torch
 matplotlib
 seaborn
+pandas
 pytest
 xarray
 zarr

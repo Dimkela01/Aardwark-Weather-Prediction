@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Tuple
@@ -295,8 +296,6 @@ def main() -> None:
     }
     metrics_path = ckpt_dir / "metrics.json"
     with metrics_path.open("w") as f:
-        import json
-
         json.dump(metrics, f, indent=2)
     print(f"Metrics saved to {metrics_path}")
 

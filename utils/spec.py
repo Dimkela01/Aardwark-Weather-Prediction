@@ -20,8 +20,9 @@ GRID_SHAPE_ORDER: Tuple[str, str, str] = ("H", "W", "C")
 # C is fixed to 2 because we use two variables: Z500 and T850.
 NUM_CHANNELS: int = len(VARIABLES)
 
-# Observation encoder input is concat(x_obs, mask) -> (H, W, 3).
-OBS_INPUT_CHANNELS: int = NUM_CHANNELS + 1
+# Encoder input is concat(x_obs, mask_float, lag_onehot) -> (H, W, 15).
+# x_obs: 3 input vars, mask: 3 channels, lag_onehot: 3 vars * 3 lags = 9.
+ENCODER_INPUT_CHANNELS: int = 15
 
 # Year-based split definition (inclusive ranges).
 SPLITS: Dict[str, Tuple[int, int]] = {

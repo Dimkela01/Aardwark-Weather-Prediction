@@ -29,7 +29,6 @@ from typing import Tuple
 import numpy as np
 import pathlib
 from contextlib import contextmanager
-import sys
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
