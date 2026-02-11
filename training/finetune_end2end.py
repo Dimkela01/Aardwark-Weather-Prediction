@@ -237,6 +237,7 @@ def main() -> None:
     parser.add_argument("--noise-std-start", type=float, default=None)
     parser.add_argument("--noise-std-end", type=float, default=None)
     parser.add_argument("--ramp-epochs", type=int, default=0)
+    parser.add_argument("--log-every", type=int, default=20)
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -341,7 +342,7 @@ def main() -> None:
         t0_proc_mses = []
         gt_step_mses = []
 
-        for x_in_lags, y_seq in loader:
+        for batch_idx, (x_in_lags, y_seq) in enumerate(loader, start=1):
             x_in_lags = x_in_lags.to(device)
             y_seq = y_seq.to(device)  # (B, K+1, H, W, 2)
 
@@ -386,6 +387,15 @@ def main() -> None:
             t0_mses.append(t0_mse.item())
             t0_proc_mses.append(t0_proc_mse.item())
             gt_step_mses.append(gt_step_mse.item())
+
+            if args.log_every and batch_idx % args.log_every == 0:
+                mean_mse = float(np.mean(mses))
+                mean_rmse = float(np.sqrt(mean_mse))
+                mean_t0 = float(np.sqrt(float(np.mean(t0_mses))))
+                print(
+                    f"Epoch {epoch:03d} | Batch {batch_idx:04d}/{len(loader):04d} | "
+                    f"rmse {mean_rmse:.6f} | t0_rmse {mean_t0:.6f}"
+                )
 
         mean_loss = float(np.mean(losses))
         mean_mse = float(np.mean(mses))
