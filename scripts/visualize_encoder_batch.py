@@ -52,9 +52,16 @@ def _save_sample(
     mask: np.ndarray,
     y_true: np.ndarray,
     y_hat: np.ndarray,
+    transpose_for_plot: bool = False,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     sns.set_theme(style="whitegrid")
+
+    if transpose_for_plot:
+        x_obs = np.transpose(x_obs, (1, 0, 2))
+        mask = np.transpose(mask, (1, 0, 2))
+        y_true = np.transpose(y_true, (1, 0, 2))
+        y_hat = np.transpose(y_hat, (1, 0, 2))
 
     # Inputs and masks
     names_in = ["mslp", "t2m", "tcwv"]
@@ -115,6 +122,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("runs/encoder_europe/visuals"))
     parser.add_argument("--num-samples", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--transpose-for-plot", action="store_true")
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -177,6 +185,7 @@ def main() -> None:
             mask[0].cpu().numpy(),
             y_t0[0].cpu().numpy(),
             y_hat[0].cpu().numpy(),
+            transpose_for_plot=args.transpose_for_plot,
         )
 
     print(f"Saved visuals to {args.out_dir}")

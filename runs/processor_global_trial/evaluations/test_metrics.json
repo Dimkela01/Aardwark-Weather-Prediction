@@ -1,0 +1,19 @@
+{
+  "test_loss_mse": 0.02220309503529578,
+  "test_rmse_overall": 0.1485693750112024,
+  "test_mae_overall": 0.09950265390415715,
+  "z500_rmse_normalized": 0.14273168407890896,
+  "z500_mae_normalized": 0.09449310082278839,
+  "z500_rmse_physical_m": 49.67892837524414,
+  "z500_mae_physical_m": 32.889095306396484,
+  "t850_rmse_normalized": 0.15407461099428674,
+  "t850_mae_normalized": 0.10451220680181295,
+  "t850_rmse_physical_K": 2.396416664123535,
+  "t850_mae_physical_K": 1.6255422830581665,
+  "num_test_samples": 1459,
+  "grid_shape": [
+    80,
+    40,
+    2
+  ]
+}

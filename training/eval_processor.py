@@ -39,7 +39,35 @@ def _compute_mae(pred: torch.Tensor, target: torch.Tensor) -> float:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate trained processor on test set")
     parser.add_argument("--test-dir", type=Path, default=Path("data/test"))
-    parser.add_argument("--ckpt-path", type=Path, default=Path("runs/processor/checkpoints/best_checkpoint.pt"))
+    parser.add_argument(
+        "--ckpt-path",
+        type=Path,
+        default=Path("runs/processor/checkpoints/best_checkpoint.pt"),
+    )
+    parser.add_argument("--stats-path", type=Path, default=Path("data/normalization_stats.npz"))
+    parser.add_argument("--suffix", type=str, default=".npz")
+    parser.add_argument(
+        "--npz-key",
+        type=str,
+        default=None,
+        help="Optional key to select from .npz (e.g., targets).",
+    )
+    parser.add_argument(
+        "--no-transpose",
+        action="store_true",
+        help="Disable (lon,lat,C)->(lat,lon,C) transpose in dataset loader.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("runs/processor/evaluations"),
+        help="Directory for evaluation figures and metrics JSON.",
+    )
+    parser.add_argument(
+        "--transpose-for-plot",
+        action="store_true",
+        help="Transpose (H, W) maps to (W, H) for visualization only.",
+    )
     parser.add_argument("--num-samples", type=int, default=4, help="Number of samples to visualize")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--device", type=str, default="cpu")
@@ -49,7 +77,7 @@ def main() -> None:
     print(f"Using device: {device}\n")
 
     # Load normalization statistics
-    norm_stats_path = Path("data/normalization_stats.npz")
+    norm_stats_path = args.stats_path
     if norm_stats_path.exists():
         norm_data = np.load(norm_stats_path)
         normalization = NormalizationStats(
@@ -62,7 +90,13 @@ def main() -> None:
 
     # Load test dataset
     print(f"Loading test dataset from {args.test_dir}...")
-    test_ds = ERA5Dataset(data_dir=args.test_dir.as_posix(), suffix=".npz", normalization=normalization)
+    test_ds = ERA5Dataset(
+        data_dir=args.test_dir.as_posix(),
+        suffix=args.suffix,
+        normalization=normalization,
+        npz_key=args.npz_key,
+        transpose=not args.no_transpose,
+    )
     test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
 
     print(f"Test set size: {len(test_ds)} pairs\n")
@@ -202,21 +236,30 @@ def main() -> None:
         var_names = ["Z500 (m)", "T850 (K)"]
         
         for var_idx, var_name in enumerate(var_names):
+            true_map = target_abs[:, :, var_idx]
+            pred_map = pred_abs[:, :, var_idx]
+            if args.transpose_for_plot:
+                true_map = true_map.T
+                pred_map = pred_map.T
+
             # True
-            im0 = axes[var_idx, 0].imshow(target_abs[:, :, var_idx], cmap='viridis')
+            im0 = axes[var_idx, 0].imshow(true_map, cmap='viridis')
             axes[var_idx, 0].set_title(f"{var_name} - Target (True Next State)")
             axes[var_idx, 0].set_ylabel("Latitude")
             plt.colorbar(im0, ax=axes[var_idx, 0])
             
             # Predicted
-            im1 = axes[var_idx, 1].imshow(pred_abs[:, :, var_idx], cmap='viridis')
+            im1 = axes[var_idx, 1].imshow(pred_map, cmap='viridis')
             axes[var_idx, 1].set_title(f"{var_name} - Predicted")
             axes[var_idx, 1].set_ylabel("Latitude")
             plt.colorbar(im1, ax=axes[var_idx, 1])
         
         # Error (absolute difference)
         for var_idx in range(2):
-            im_err = axes[2, var_idx].imshow(error_abs[:, :, var_idx], cmap='RdYlBu_r')
+            err_map = error_abs[:, :, var_idx]
+            if args.transpose_for_plot:
+                err_map = err_map.T
+            im_err = axes[2, var_idx].imshow(err_map, cmap='RdYlBu_r')
             axes[2, var_idx].set_title(f"{var_names[var_idx]} - Absolute Error")
             axes[2, var_idx].set_ylabel("Latitude")
             axes[2, var_idx].set_xlabel("Longitude")
@@ -225,7 +268,7 @@ def main() -> None:
         plt.tight_layout()
         
         # Save figure
-        output_dir = Path("runs/processor/evaluations")
+        output_dir = args.out_dir
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / f"sample_{sample_idx:03d}_prediction.png"
         plt.savefig(output_path, dpi=100, bbox_inches='tight')
@@ -234,7 +277,7 @@ def main() -> None:
         plt.close()
     
     print()
-    print(f"All visualizations saved to runs/processor/evaluations/")
+    print(f"All visualizations saved to {args.out_dir}/")
     
     # Save metrics to JSON
     metrics = {
@@ -253,7 +296,7 @@ def main() -> None:
         "grid_shape": [h, w, c],
     }
     
-    metrics_path = Path("runs/processor/evaluations/test_metrics.json")
+    metrics_path = args.out_dir / "test_metrics.json"
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     with open(metrics_path, "w") as f:
         json.dump(metrics, f, indent=2)
