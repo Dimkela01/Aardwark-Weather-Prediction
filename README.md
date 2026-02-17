@@ -171,4 +171,4 @@ The full pipeline checkpoint contains both `encoder_state` and `processor_state`
 
 The encoder takes 15 input channels: 3 observed values + 3 mask channels + 9 lag one-hot channels (3 variables x 3 lag times).
 
-See [PROJECT_REPORT.md](PROJECT_REPORT.md) for a detailed discussion of the dataset, architecture choices, training procedure, Europe vs. global comparison, and results.
+See [Project_report.pdf](Project_Report.pdf) for a detailed discussion of the dataset, architecture choices, training procedure, Europe vs. global comparison, and results.
